@@ -3,6 +3,7 @@ package app.stiksound.core.media
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import android.util.Log
 import app.stiksound.core.data.ProjectArchiveRepository
 import app.stiksound.core.domain.AudioMode
 import app.stiksound.core.domain.BundleMetadata
@@ -22,6 +23,7 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.time.Instant
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -92,7 +94,13 @@ class MediaExporter @Inject constructor(
                 if (assoc == null) throw StikSoundException(StikSoundErrorCode.UNSUPPORTED_AUDIO, "Attach audio first.")
 
                 val webpBytes = if (sticker.format.name == "WEBP" && sticker.animated && stickerBytes.size <= Limits.MAX_ANIMATED_WEBP_BYTES) {
+                    RustMediaBridge.validateWhatsappWebp(stickerBytes, requireAnimated = true)
                     stickerBytes
+                } else if (sticker.format.name == "GIF" && sticker.animated) {
+                    val cap = (maxWindowMsOverride ?: profile.maxAudioMs).coerceIn(Limits.MIN_TRIM_DURATION_MS, profile.maxAudioMs)
+                    val animStart = sticker.edit.video_start_ms ?: 0
+                    val animEnd = (sticker.edit.video_end_ms ?: (animStart + cap)).coerceAtMost(animStart + cap)
+                    RustMediaBridge.encodeAnimatedWebpFromGif(stickerBytes, cropX, cropY, cropZoom, animStart, animEnd)
                 } else {
                     val frame = RustMediaBridge.renderCroppedStickerRgba(stickerBytes, cropX, cropY, cropZoom, true, null)
                     encodeStaticWebpWithLossyFallback(frame)
@@ -148,6 +156,7 @@ class MediaExporter @Inject constructor(
                 } else {
                     null
                 }
+                Log.i("MediaExporter", "VIDEO_MP4 wavReady bytes=${wavBytes?.size ?: 0} durationMs=$durationMs")
 
                 val outFile = File.createTempFile("stik_mp4_", ".mp4", context.cacheDir)
                 try {
@@ -163,10 +172,18 @@ class MediaExporter @Inject constructor(
                             forceExact512 = true,
                             targetDurationMs = durationMs,
                         )
+                        Log.i("MediaExporter", "VIDEO_MP4 gifDecoded count=${decoded.size}")
+                        val sha256 = MessageDigest.getInstance("SHA-256")
+                        val compositedCache = HashMap<ByteBuffer, ByteArray>()
                         frames = decoded.map { f ->
-                            // Composite each GIF frame onto solid matte for H.264 MP4
-                            TimedRgbaFrame(compositeRgbaBytesOnMatte(f.rgba, matte), f.durationMs)
+                            // Deduplicate identical looped GIF frames in native SHA-256 before matte compositing.
+                            val digest = ByteBuffer.wrap(sha256.digest(f.rgba))
+                            val composited = compositedCache.getOrPut(digest) {
+                                compositeRgbaBytesOnMatte(f.rgba, matte)
+                            }
+                            TimedRgbaFrame(composited, f.durationMs)
                         }
+                        Log.i("MediaExporter", "VIDEO_MP4 matteComposited unique=${compositedCache.size} total=${frames.size}")
                         frameW = Limits.STICKER_DIMENSION_PX
                         frameH = Limits.STICKER_DIMENSION_PX
                     } else {
@@ -183,6 +200,7 @@ class MediaExporter @Inject constructor(
                         frameH = rendered.height
                     }
 
+                    Log.i("MediaExporter", "VIDEO_MP4 starting encoder: ${frames.size} frames (${frameW}x$frameH)")
                     StillOrGifToMp4Encoder.encodeFramesWithWavToMp4(
                         frames = frames,
                         width = frameW,
@@ -192,6 +210,7 @@ class MediaExporter @Inject constructor(
                         outputFile = outFile,
                     )
                     val mp4Bytes = outFile.readBytes()
+                    Log.i("MediaExporter", "VIDEO_MP4 encode complete: ${mp4Bytes.size} bytes")
                     val sec = maxAudioMs / 1000
                     ExportArtifact(profile, "$safeName-${sec}s.mp4", "video/mp4", mp4Bytes, durationMs)
                 } finally {
@@ -325,11 +344,21 @@ class MediaExporter @Inject constructor(
         val out = ByteArray(rgba.size)
         var i = 0
         while (i + 3 < rgba.size) {
-            val a = (rgba[i + 3].toInt() and 0xFF) / 255f
-            val inv = 1f - a
-            out[i] = ((rgba[i].toInt() and 0xFF) * a + mr * inv).toInt().coerceIn(0, 255).toByte()
-            out[i + 1] = ((rgba[i + 1].toInt() and 0xFF) * a + mg * inv).toInt().coerceIn(0, 255).toByte()
-            out[i + 2] = ((rgba[i + 2].toInt() and 0xFF) * a + mb * inv).toInt().coerceIn(0, 255).toByte()
+            val a = rgba[i + 3].toInt() and 0xFF
+            if (a == 255) {
+                out[i] = rgba[i]
+                out[i + 1] = rgba[i + 1]
+                out[i + 2] = rgba[i + 2]
+            } else if (a == 0) {
+                out[i] = mr.toByte()
+                out[i + 1] = mg.toByte()
+                out[i + 2] = mb.toByte()
+            } else {
+                val inv = 255 - a
+                out[i] = (((rgba[i].toInt() and 0xFF) * a + mr * inv + 127) / 255).toByte()
+                out[i + 1] = (((rgba[i + 1].toInt() and 0xFF) * a + mg * inv + 127) / 255).toByte()
+                out[i + 2] = (((rgba[i + 2].toInt() and 0xFF) * a + mb * inv + 127) / 255).toByte()
+            }
             out[i + 3] = 0xFF.toByte()
             i += 4
         }

@@ -1,0 +1,424 @@
+package app.stiksound.android
+
+import android.content.Intent
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.ViewModelProvider
+import app.stiksound.core.data.ProjectArchiveRepository
+import app.stiksound.core.domain.ExportProfileId
+import app.stiksound.core.domain.Limits
+import app.stiksound.core.domain.StickerFormat
+import app.stiksound.core.rustbridge.RustMediaBridge
+import app.stiksound.feature.editor.EditorViewModel
+import app.stiksound.feature.whatsapp.StickerContentProvider
+import app.stiksound.feature.whatsapp.WhatsAppPackRepository
+import dagger.hilt.android.EntryPointAccessors
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class AnimatedWhatsAppE2eTest {
+
+    @get:Rule
+    val composeRule = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun fromZeroToAnimatedStickerWithAudioAndWhatsAppExports() {
+        val context = composeRule.activity
+        val viewModel = ViewModelProvider(context)[EditorViewModel::class.java]
+        val whatsAppDao = EntryPointAccessors.fromApplication(
+            context.applicationContext,
+            StickerContentProvider.ProviderEntryPoint::class.java,
+        ).whatsAppPackDao()
+        val archiveRepo = ProjectArchiveRepository()
+        val packRepo = WhatsAppPackRepository(context.applicationContext, whatsAppDao)
+
+        // 1. Start from zero: blank workspace renders empty drop zone & disabled export
+        composeRule.onNodeWithText("Paste your sticker here").assertIsDisplayed()
+        composeRule.onNodeWithText("5s").assertIsDisplayed()
+        composeRule.onNodeWithText("10s").assertIsDisplayed()
+        val exportDesc = "Preview and copy. Pasting it in the chat sends it as a video (Ctrl+V)"
+        composeRule.onNodeWithContentDescription(exportDesc).assertIsNotEnabled()
+
+        // 2. Create real transparent animated GIF (160x80, 3 frames x 150ms = 450ms) and 6.0s 48kHz WAV audio
+        val gifFile = File(context.cacheDir, "e2e_anim.gif").apply {
+            writeBytes(buildAnimatedTransparentGif(width = 160, height = 80))
+        }
+        val wavFile = File(context.cacheDir, "e2e_sound.wav").apply {
+            writeBytes(buildPcmWav(durationMs = 6_000))
+        }
+        val gifUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", gifFile)
+        val wavUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", wavFile)
+
+        try {
+            // 3. Import animated GIF & audio via FileProvider content URIs
+            viewModel.handleVisualUri(gifUri)
+            composeRule.waitUntil(timeoutMillis = 10_000) {
+                viewModel.uiState.value.manifest.stickers.isNotEmpty() && !viewModel.uiState.value.isBusy
+            }
+            val loadedSticker = viewModel.uiState.value.manifest.stickers.first()
+            assertEquals(StickerFormat.GIF, loadedSticker.format)
+            assertTrue(loadedSticker.animated)
+            assertEquals(160, loadedSticker.width)
+            assertEquals(80, loadedSticker.height)
+
+            viewModel.handleAudioUri(wavUri)
+            composeRule.waitUntil(timeoutMillis = 10_000) {
+                viewModel.uiState.value.manifest.audios.isNotEmpty() && !viewModel.uiState.value.isBusy
+            }
+
+            // 4. Verify interactive Compose controls: pan/zoom, transparent -> matte transition, and 5s preset
+            composeRule.onNodeWithText("Transparent").assertIsDisplayed()
+            composeRule.onNodeWithText("Transparent").performClick()
+            assertEquals(ExportProfileId.ANIMATED_WEBP, viewModel.uiState.value.manifest.export.profile)
+
+            composeRule.onNodeWithText("White").performClick()
+            assertEquals(ExportProfileId.VIDEO_MP4, viewModel.uiState.value.manifest.export.profile)
+
+            viewModel.updateClassicCrop(0.75f, 0.25f, 1.4f)
+            composeRule.onNodeWithText("5s").performClick()
+            assertEquals(5_000, viewModel.uiState.value.maxDurationMs)
+
+            val assoc = viewModel.uiState.value.manifest.associations.first()
+            assertEquals(5_000, assoc.end_ms - assoc.start_ms)
+
+            // 5. Export default VIDEO_MP4 (512x512 H.264 + AAC 5s animated sticker for WhatsApp Share / Gallery)
+            composeRule.onNodeWithContentDescription(exportDesc).performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 90_000) {
+                viewModel.uiState.value.readyArtifact != null && !viewModel.uiState.value.isBusy
+            }
+            val mp4Artifact = checkNotNull(viewModel.uiState.value.readyArtifact)
+            assertEquals(ExportProfileId.VIDEO_MP4, mp4Artifact.profile)
+            assertEquals("video/mp4", mp4Artifact.mimeType)
+            assertTrue(mp4Artifact.bytes.size > 1_000)
+
+            // Verify ReadyPreviewCard renders Share & Save to Gallery
+            composeRule.onAllNodesWithText("Share")[0].assertIsDisplayed()
+            composeRule.onAllNodesWithText("Save to Gallery")[0].assertIsDisplayed()
+
+            // Verify real encoded MP4 tracks & duration (~5000ms) with MediaExtractor + MediaMetadataRetriever
+            val mp4CheckFile = File(context.cacheDir, "e2e_exported.mp4").apply { writeBytes(mp4Artifact.bytes) }
+            try {
+                verifyMp4TracksAndDuration(mp4CheckFile, expectedWidth = 512, expectedHeight = 512, expectedMs = 5_000)
+            } finally {
+                mp4CheckFile.delete()
+            }
+
+            // Verify outgoing Share intent (ACTION_SEND -> WhatsApp / System Share Sheet) reads real URI bytes
+            val shareIntent = runBlocking { viewModel.buildShareIntent(mp4Artifact) }
+            assertEquals(Intent.ACTION_SEND, shareIntent.action)
+            assertEquals("video/mp4", shareIntent.type)
+            assertTrue((shareIntent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION) != 0)
+            val sharedUri = IntentCompat.getParcelableExtra(shareIntent, Intent.EXTRA_STREAM, Uri::class.java)
+            assertNotNull(sharedUri)
+            context.contentResolver.openInputStream(sharedUri!!)?.use { stream ->
+                assertEquals(mp4Artifact.bytes.size, stream.readBytes().size)
+            }
+
+            // Save to MediaStore.Video
+            composeRule.onAllNodesWithText("Save to Gallery")[0].performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) {
+                viewModel.uiState.value.toastMessage != null
+            }
+            viewModel.clearToast()
+
+            // 6. Export Sound Bundle (.stiksound.zip: Animated WebP + Ogg/Opus)
+            composeRule.onNodeWithText("Back").performClick()
+            viewModel.setExportProfile(ExportProfileId.SOUND_BUNDLE)
+            composeRule.onNodeWithContentDescription(exportDesc).performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 45_000) {
+                viewModel.uiState.value.readyArtifact?.profile == ExportProfileId.SOUND_BUNDLE && !viewModel.uiState.value.isBusy
+            }
+            val bundleArtifact = checkNotNull(viewModel.uiState.value.readyArtifact)
+            val openedBundle = runBlocking { archiveRepo.openProjectZip(bundleArtifact.bytes) }
+            val bundleWebp = checkNotNull(openedBundle.assets["sticker.webp"])
+            val bundleOgg = checkNotNull(openedBundle.assets["sound.ogg"])
+            val bundleWebpInfo = RustMediaBridge.validateWhatsappWebp(bundleWebp, requireAnimated = true)
+            assertTrue(bundleWebpInfo.animated)
+            assertEquals(512, bundleWebpInfo.width.toInt())
+            assertTrue(bundleWebpInfo.byteLen.toInt() <= Limits.MAX_ANIMATED_WEBP_BYTES)
+            assertEquals("OggS", String(bundleOgg, 0, 4, Charsets.US_ASCII))
+            assertTrue(bundleOgg.decodeToString().contains("OpusHead"))
+
+            // 7. Export Animated WebP + populate 3-sticker Animated WhatsApp Pack + verify UI & install Intent
+            composeRule.onNodeWithText("Back").performClick()
+            viewModel.setExportProfile(ExportProfileId.ANIMATED_WEBP)
+            composeRule.onNodeWithContentDescription(exportDesc).performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 45_000) {
+                viewModel.uiState.value.readyArtifact?.profile == ExportProfileId.ANIMATED_WEBP && !viewModel.uiState.value.isBusy
+            }
+            val animWebpArtifact = checkNotNull(viewModel.uiState.value.readyArtifact)
+            val validWebp = RustMediaBridge.validateWhatsappWebp(animWebpArtifact.bytes, requireAnimated = true)
+            assertTrue(validWebp.animated)
+            assertTrue(validWebp.byteLen.toInt() <= Limits.MAX_ANIMATED_WEBP_BYTES)
+            composeRule.onNodeWithText("Add to WhatsApp Pack").assertIsDisplayed()
+
+            val pack = runBlocking { packRepo.createPack("E2E Animated Pack", "StikSound", animated = true) }
+            try {
+                runBlocking {
+                    repeat(3) {
+                        packRepo.addStickerToPack(pack.packId, animWebpArtifact.bytes)
+                    }
+                }
+                val savedPack = runBlocking { packRepo.packsFlow.first().first { it.pack.packId == pack.packId } }
+                assertEquals(3, savedPack.stickers.size)
+                assertTrue(savedPack.pack.animated)
+                val trayFile = File(packRepo.getPackDir(pack.packId), savedPack.pack.trayIconFile)
+                assertTrue(trayFile.exists())
+                assertTrue(trayFile.length() in 1..Limits.MAX_WHATSAPP_TRAY_ICON_BYTES.toLong())
+                savedPack.stickers.forEach { stk ->
+                    val stkFile = File(packRepo.getPackDir(pack.packId), stk.fileName)
+                    assertTrue(stkFile.exists())
+                    val info = RustMediaBridge.validateWhatsappWebp(stkFile.readBytes(), requireAnimated = true)
+                    assertTrue(info.animated)
+                }
+
+                // Verify WhatsApp StickerContentProvider cursor & binary asset streams
+                val authority = "${context.packageName}.stickercontentprovider"
+                val metaUri = Uri.parse("content://$authority/metadata/${pack.packId}")
+                context.contentResolver.query(metaUri, null, null, null, null)?.use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals(pack.packId, c.getString(c.getColumnIndexOrThrow("sticker_pack_identifier")))
+                    assertEquals(1, c.getInt(c.getColumnIndexOrThrow("animated_sticker_pack")))
+                    assertEquals("tray.png", c.getString(c.getColumnIndexOrThrow("sticker_pack_icon")))
+                } ?: throw AssertionError("StickerContentProvider /metadata returned null cursor")
+
+                val stickersUri = Uri.parse("content://$authority/stickers/${pack.packId}")
+                val servedNames = ArrayList<String>()
+                context.contentResolver.query(stickersUri, null, null, null, null)?.use { c ->
+                    while (c.moveToNext()) {
+                        servedNames.add(c.getString(c.getColumnIndexOrThrow("sticker_file_name")))
+                    }
+                } ?: throw AssertionError("StickerContentProvider /stickers returned null cursor")
+                assertEquals(3, servedNames.size)
+
+                val servedStickerUri = Uri.parse("content://$authority/stickers_asset/${pack.packId}/${servedNames.first()}")
+                context.contentResolver.openAssetFileDescriptor(servedStickerUri, "r")?.use { afd ->
+                    val bytes = afd.createInputStream().use { it.readBytes() }
+                    assertArrayEquals(animWebpArtifact.bytes, bytes)
+                } ?: throw AssertionError("StickerContentProvider could not open sticker asset")
+
+                val servedTrayUri = Uri.parse("content://$authority/stickers_asset/${pack.packId}/tray.png")
+                context.contentResolver.openAssetFileDescriptor(servedTrayUri, "r")?.use { afd ->
+                    val bytes = afd.createInputStream().use { it.readBytes() }
+                    assertTrue(bytes.size in 1..Limits.MAX_WHATSAPP_TRAY_ICON_BYTES)
+                } ?: throw AssertionError("StickerContentProvider could not open tray icon")
+            } finally {
+                runBlocking { packRepo.deletePack(pack.packId) }
+            }
+
+            // 8. Re-import the exported 5s MP4 into Video 2.0 Studio & verify Media3 Transformer export with original audio
+            val mp4InputFile = File(context.cacheDir, "e2e_video2_in.mp4").apply { writeBytes(mp4Artifact.bytes) }
+            try {
+                val mp4InputUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", mp4InputFile)
+                composeRule.onNodeWithText("Back").performClick()
+                viewModel.handleVisualUri(mp4InputUri)
+                composeRule.waitUntil(timeoutMillis = 15_000) {
+                    viewModel.uiState.value.activeVideoJob != null && !viewModel.uiState.value.isBusy
+                }
+                composeRule.onNodeWithText("Original").assertIsDisplayed()
+                composeRule.onNodeWithText("Mute").assertIsDisplayed()
+
+                viewModel.setExportProfile(ExportProfileId.VIDEO_MP4)
+                composeRule.onNodeWithContentDescription(exportDesc).performClick()
+                waitForConditionOrError(viewModel, timeoutMillis = 90_000) {
+                    viewModel.uiState.value.readyArtifact != null && !viewModel.uiState.value.isBusy
+                }
+                val v2Mp4 = checkNotNull(viewModel.uiState.value.readyArtifact)
+                assertEquals("video/mp4", v2Mp4.mimeType)
+                val v2CheckFile = File(context.cacheDir, "e2e_v2_out.mp4").apply { writeBytes(v2Mp4.bytes) }
+                try {
+                    verifyMp4TracksAndDuration(v2CheckFile, expectedWidth = 512, expectedHeight = 512, expectedMs = 5_000)
+                } finally {
+                    v2CheckFile.delete()
+                }
+            } finally {
+                mp4InputFile.delete()
+            }
+        } finally {
+            gifFile.delete()
+            wavFile.delete()
+            viewModel.resetWorkspace()
+        }
+    }
+
+    private fun waitForConditionOrError(
+        viewModel: EditorViewModel,
+        timeoutMillis: Long = 60_000,
+        condition: () -> Boolean,
+    ) {
+        composeRule.waitUntil(timeoutMillis = timeoutMillis) {
+            viewModel.uiState.value.activeError?.let { err ->
+                throw AssertionError("UI state entered activeError: ${err.message}", err)
+            }
+            condition()
+        }
+    }
+
+    private fun verifyMp4TracksAndDuration(mp4File: File, expectedWidth: Int, expectedHeight: Int, expectedMs: Int) {
+        val retriever = MediaMetadataRetriever()
+        val extractor = MediaExtractor()
+        try {
+            retriever.setDataSource(mp4File.absolutePath)
+            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toIntOrNull() ?: 0
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            assertEquals(expectedWidth, w)
+            assertEquals(expectedHeight, h)
+            assertTrue("Expected MP4 duration near ${expectedMs}ms, got ${durMs}ms", durMs in (expectedMs - 250)..(expectedMs + 250))
+
+            extractor.setDataSource(mp4File.absolutePath)
+            var videoTrack = -1
+            var audioTrack = -1
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) videoTrack = i
+                if (mime.startsWith("audio/")) audioTrack = i
+            }
+            assertTrue("Missing video track in exported MP4", videoTrack >= 0)
+            assertTrue("Missing audio track in exported MP4", audioTrack >= 0)
+
+            extractor.selectTrack(videoTrack)
+            var frameCount = 0
+            var lastVideoPtsUs = 0L
+            while (extractor.sampleTrackIndex >= 0) {
+                lastVideoPtsUs = maxOf(lastVideoPtsUs, extractor.sampleTime)
+                frameCount++
+                extractor.advance()
+            }
+            assertTrue("Expected >= 60 video frames for 5s @ 24fps, got $frameCount", frameCount >= 60)
+            assertTrue("Expected last video PTS >= 4_500_000us, got $lastVideoPtsUs", lastVideoPtsUs >= 4_500_000L)
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    /**
+     * Synthesizes a valid 3-frame transparent 160x80 GIF89a animation with 150ms per frame.
+     */
+    private fun buildAnimatedTransparentGif(width: Int, height: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        fun writeShortLE(v: Int) {
+            out.write(v and 0xFF)
+            out.write((v shr 8) and 0xFF)
+        }
+        out.write("GIF89a".toByteArray(Charsets.US_ASCII))
+        writeShortLE(width)
+        writeShortLE(height)
+        // Global Color Table Flag=1, Color Res=1, Sort=0, Size=1 (4 colors)
+        out.write(0x91)
+        out.write(0) // bg color index
+        out.write(0) // pixel aspect
+        // 4 RGB palette entries: 0=transparent, 1=green, 2=blue, 3=yellow
+        out.write(byteArrayOf(0, 0, 0, 37, 211.toByte(), 102, 40, 120, 240.toByte(), 250.toByte(), 200.toByte(), 40))
+
+        // Netscape 2.0 infinite loop extension
+        out.write(byteArrayOf(0x21, 0xFF.toByte(), 11))
+        out.write("NETSCAPE2.0".toByteArray(Charsets.US_ASCII))
+        out.write(byteArrayOf(3, 1, 0, 0, 0))
+
+        for (frameIdx in 0 until 3) {
+            // GCE: disposal=2 (restore bg), transparent flag=1, delay=15 (150ms), transparent idx=0
+            out.write(byteArrayOf(0x21, 0xF9.toByte(), 4, 0x09, 15, 0, 0, 0))
+            out.write(0x2C) // Image descriptor
+            writeShortLE(0)
+            writeShortLE(0)
+            writeShortLE(width)
+            writeShortLE(height)
+            out.write(0) // no local color table
+
+            // Uncompressed-safe 3-bit LZW stream (minCodeSize=2 => Clear=4, EOI=5)
+            out.write(2)
+            val lzwBytes = encodeFixed3BitLzw(width, height, frameIdx)
+            var pos = 0
+            while (pos < lzwBytes.size) {
+                val block = minOf(255, lzwBytes.size - pos)
+                out.write(block)
+                out.write(lzwBytes, pos, block)
+                pos += block
+            }
+            out.write(0) // block terminator
+        }
+        out.write(0x3B) // Trailer
+        return out.toByteArray()
+    }
+
+    private fun encodeFixed3BitLzw(width: Int, height: Int, frameIdx: Int): ByteArray {
+        val out = ByteArrayOutputStream()
+        var bitBuf = 0
+        var bitCount = 0
+        fun emit(code: Int) {
+            bitBuf = bitBuf or ((code and 0x7) shl bitCount)
+            bitCount += 3
+            while (bitCount >= 8) {
+                out.write(bitBuf and 0xFF)
+                bitBuf = bitBuf ushr 8
+                bitCount -= 8
+            }
+        }
+        emit(4) // initial Clear
+        var sinceClear = 0
+        val fgColor = (frameIdx % 3) + 1
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                val px = if (x in (20 + frameIdx * 35) until (60 + frameIdx * 35) && y in 15 until 65) fgColor else 0
+                emit(px)
+                sinceClear++
+                if (sinceClear >= 2) {
+                    emit(4) // Clear before LZW dictionary grows to 4-bit width
+                    sinceClear = 0
+                }
+            }
+        }
+        emit(5) // EOI
+        if (bitCount > 0) {
+            out.write(bitBuf and 0xFF)
+        }
+        return out.toByteArray()
+    }
+
+    private fun buildPcmWav(durationMs: Int): ByteArray {
+        val sampleRate = 48_000
+        val samples = (sampleRate * durationMs) / 1000
+        val dataSize = samples * 2
+        val buf = ByteBuffer.allocate(44 + dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        buf.put("RIFF".toByteArray())
+        buf.putInt(36 + dataSize)
+        buf.put("WAVE".toByteArray())
+        buf.put("fmt ".toByteArray())
+        buf.putInt(16)
+        buf.putShort(1)
+        buf.putShort(1)
+        buf.putInt(sampleRate)
+        buf.putInt(sampleRate * 2)
+        buf.putShort(2)
+        buf.putShort(16)
+        buf.put("data".toByteArray())
+        buf.putInt(dataSize)
+        for (i in 0 until samples) {
+            buf.putShort((if ((i / 60) % 2 == 0) 7000 else -7000).toShort())
+        }
+        return buf.array()
+    }
+}

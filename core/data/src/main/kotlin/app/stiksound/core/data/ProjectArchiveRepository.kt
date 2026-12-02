@@ -1,8 +1,10 @@
 package app.stiksound.core.data
 
+import app.stiksound.core.domain.AudioFormat
 import app.stiksound.core.domain.Limits
 import app.stiksound.core.domain.ProjectManifest
 import app.stiksound.core.domain.SchemaValidator
+import app.stiksound.core.domain.StickerFormat
 import app.stiksound.core.domain.StikSoundErrorCode
 import app.stiksound.core.domain.StikSoundException
 import app.stiksound.core.rustbridge.RustMediaBridge
@@ -70,18 +72,47 @@ class ProjectArchiveRepository @Inject constructor() {
         SchemaValidator.validateManifest(manifest)
 
         val assets = HashMap<String, ByteArray>()
-        for (sticker in manifest.stickers) {
-            val data = byPath[sticker.file]
-                ?: throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Missing sticker bytes: ${sticker.file}")
-            assets[sticker.file] = data
-        }
-        for (audio in manifest.audios) {
-            val data = byPath[audio.file]
-                ?: throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Missing audio bytes: ${audio.file}")
-            assets[audio.file] = data
+        val bundle = manifest.bundle
+        val bundleSticker = bundle?.let { byPath[it.files.sticker] }
+        val bundleAudio = bundle?.let { byPath[it.files.audio] }
+        if (bundle != null) {
+            if (bundleSticker != null) assets[bundle.files.sticker] = bundleSticker
+            if (bundleAudio != null) assets[bundle.files.audio] = bundleAudio
         }
 
-        LoadedProjectArchive(manifest = manifest, assets = assets)
+        val normalizedStickers = manifest.stickers.map { sticker ->
+            val raw = byPath[sticker.file]
+            if (raw != null) {
+                assets[sticker.file] = raw
+                sticker
+            } else if (bundleSticker != null) {
+                assets[sticker.file] = bundleSticker
+                sticker.copy(
+                    format = StickerFormat.WEBP,
+                    width = Limits.STICKER_DIMENSION_PX,
+                    height = Limits.STICKER_DIMENSION_PX,
+                )
+            } else {
+                throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Missing sticker bytes: ${sticker.file}")
+            }
+        }
+        val normalizedAudios = manifest.audios.map { audio ->
+            val raw = byPath[audio.file]
+            if (raw != null) {
+                assets[audio.file] = raw
+                audio
+            } else if (bundleAudio != null) {
+                assets[audio.file] = bundleAudio
+                audio.copy(format = AudioFormat.OGG)
+            } else {
+                throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Missing audio bytes: ${audio.file}")
+            }
+        }
+
+        LoadedProjectArchive(
+            manifest = manifest.copy(stickers = normalizedStickers, audios = normalizedAudios),
+            assets = assets,
+        )
     }
 
     suspend fun buildSoundBundleZip(

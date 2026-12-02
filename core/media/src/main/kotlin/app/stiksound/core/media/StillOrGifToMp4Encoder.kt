@@ -7,6 +7,8 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
+import android.util.Log
 import app.stiksound.core.domain.Limits
 import app.stiksound.core.domain.StikSoundErrorCode
 import app.stiksound.core.domain.StikSoundException
@@ -14,10 +16,11 @@ import app.stiksound.core.rustbridge.TimedRgbaFrame
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.IdentityHashMap
 
 /**
  * Hardware-backed MediaCodec + MediaMuxer encoder turning a static 1:1 RGBA sticker
- * or decoded GIF loop plus synced 48 kHz mono WAV audio into a fast-start H.264/AAC MP4.
+ * or decoded GIF loop plus synced 48 kHz mono WAV audio into an H.264/AAC MP4.
  */
 object StillOrGifToMp4Encoder {
     fun encodeFramesWithWavToMp4(
@@ -39,6 +42,9 @@ object StillOrGifToMp4Encoder {
             setInteger(MediaFormat.KEY_BIT_RATE, 1_500_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, 24)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
         }
         val videoEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         val audioEncoder = if (wavBytes != null) {
@@ -49,6 +55,8 @@ object StillOrGifToMp4Encoder {
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
 
         var inputSurface: android.view.Surface? = null
+        val bitmapCache = IdentityHashMap<ByteArray, Bitmap>()
+        var uncachedBitmap: Bitmap? = null
         try {
             videoEncoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             inputSurface = videoEncoder.createInputSurface()
@@ -66,85 +74,85 @@ object StillOrGifToMp4Encoder {
                 audioEncoder.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                 audioEncoder.start()
             }
+            Log.i("StillOrGifToMp4Encoder", "Encoders started (${evenW}x$evenH, audio=${audioEncoder != null})")
 
             var videoTrackIndex = -1
             var audioTrackIndex = -1
             var muxerStarted = false
 
-            fun maybeStartMuxer() {
+            val pendingVideoSamples = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
+            val pendingAudioSamples = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
+
+            fun maybeStartAndFlushMuxer() {
                 if (!muxerStarted && videoTrackIndex >= 0 && (audioEncoder == null || audioTrackIndex >= 0)) {
                     muxer.start()
                     muxerStarted = true
+                    Log.i("StillOrGifToMp4Encoder", "Muxer started (v=$videoTrackIndex, a=$audioTrackIndex)")
+                    for ((bytes, info) in pendingVideoSamples) {
+                        muxer.writeSampleData(videoTrackIndex, ByteBuffer.wrap(bytes), info)
+                    }
+                    pendingVideoSamples.clear()
+                    for ((bytes, info) in pendingAudioSamples) {
+                        muxer.writeSampleData(audioTrackIndex, ByteBuffer.wrap(bytes), info)
+                    }
+                    pendingAudioSamples.clear()
                 }
             }
 
-            // First encode audio to memory buffers or interleave with video once both formats arrive.
-            // To avoid MediaMuxer track-start deadlock, step video & audio concurrently.
+            fun resolveFrameBitmap(rgba: ByteArray): Bitmap {
+                bitmapCache[rgba]?.let { return it }
+                if (bitmapCache.size < 32) {
+                    return rgbaToBitmap(rgba, width, height).also { bitmapCache[rgba] = it }
+                }
+                uncachedBitmap?.recycle()
+                return rgbaToBitmap(rgba, width, height).also { uncachedBitmap = it }
+            }
+
             val pcmData = wavBytes?.let { extractWavPcm(it) } ?: ByteArray(0)
             var audioOffset = 0
             var audioPtsUs = 0L
             var audioInDone = audioEncoder == null
             var audioOutDone = audioEncoder == null
 
-            // Prepare frame schedule at 24 fps across targetDurationMs
+            // Schedule frames at 24 fps and stamp deterministic video PTS so duration matches targetDurationMs.
             val stepUs = 41_667L
             val totalUs = targetDurationMs.toLong() * 1000L
             var currentFrameIdx = 0
-            var frameSwitchAtUs = frames[0].durationMs.toLong() * 1000L
-            var currentBitmap = rgbaToBitmap(frames[0].rgba, width, height)
+            var frameSwitchAtUs = frames[0].durationMs.toLong().coerceAtLeast(8L) * 1000L
+            var activeBitmap = resolveFrameBitmap(frames[0].rgba)
             var videoPtsUs = 0L
+            var writtenVideoFrames = 0L
             var videoInDone = false
             var videoOutDone = false
 
             val vInfo = MediaCodec.BufferInfo()
             val aInfo = MediaCodec.BufferInfo()
             val paint = Paint(Paint.FILTER_BITMAP_FLAG)
-            val pendingVideoSamples = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
-            val pendingAudioSamples = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
 
             while (!videoOutDone || !audioOutDone) {
-                if (!videoInDone) {
-                    if (videoPtsUs >= totalUs) {
-                        videoEncoder.signalEndOfInputStream()
-                        videoInDone = true
-                    } else {
-                        while (frames.size > 1 && videoPtsUs >= frameSwitchAtUs) {
-                            currentFrameIdx = (currentFrameIdx + 1) % frames.size
-                            frameSwitchAtUs += frames[currentFrameIdx].durationMs.toLong().coerceAtLeast(8L) * 1000L
-                            currentBitmap.recycle()
-                            currentBitmap = rgbaToBitmap(frames[currentFrameIdx].rgba, width, height)
-                        }
-                        val canvas: Canvas = inputSurface.lockCanvas(null)
-                        try {
-                            canvas.drawBitmap(currentBitmap, 0f, 0f, paint)
-                        } finally {
-                            inputSurface.unlockCanvasAndPost(canvas)
-                        }
-                        videoPtsUs += stepUs
-                    }
-                }
-
-                // Drain video encoder
-                while (true) {
+                // Drain encoders first so Surface BufferQueue never blocks with full output queues.
+                while (!videoOutDone) {
                     val vIdx = videoEncoder.dequeueOutputBuffer(vInfo, if (videoInDone) 5_000L else 0L)
                     if (vIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         videoTrackIndex = muxer.addTrack(videoEncoder.outputFormat)
-                        maybeStartMuxer()
+                        maybeStartAndFlushMuxer()
                     } else if (vIdx >= 0) {
                         val buf = videoEncoder.getOutputBuffer(vIdx)!!
                         val isCfg = (vInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                         if (!isCfg && vInfo.size > 0) {
+                            val fixedPtsUs = writtenVideoFrames * stepUs
+                            writtenVideoFrames++
                             buf.position(vInfo.offset)
                             buf.limit(vInfo.offset + vInfo.size)
-                            val copyInfo = MediaCodec.BufferInfo().apply {
-                                set(0, vInfo.size, videoPtsUs.coerceAtMost(vInfo.presentationTimeUs), vInfo.flags)
+                            val fixedInfo = MediaCodec.BufferInfo().apply {
+                                set(0, vInfo.size, fixedPtsUs, vInfo.flags)
                             }
                             if (muxerStarted) {
-                                muxer.writeSampleData(videoTrackIndex, buf, vInfo)
+                                muxer.writeSampleData(videoTrackIndex, buf, fixedInfo)
                             } else {
                                 val bytes = ByteArray(vInfo.size)
                                 buf.get(bytes)
-                                pendingVideoSamples.add(bytes to copyInfo)
+                                pendingVideoSamples.add(bytes to fixedInfo)
                             }
                         }
                         videoEncoder.releaseOutputBuffer(vIdx, false)
@@ -159,16 +167,23 @@ object StillOrGifToMp4Encoder {
 
                 // Feed and drain audio encoder
                 if (audioEncoder != null && !audioOutDone) {
-                    if (!audioInDone) {
+                    var audioFeeds = 0
+                    while (!audioInDone && audioFeeds < 8) {
                         val inIdx = audioEncoder.dequeueInputBuffer(0L)
-                        if (inIdx >= 0) {
-                            val inBuf = audioEncoder.getInputBuffer(inIdx)!!
-                            inBuf.clear()
-                            if (audioOffset >= pcmData.size) {
+                        if (inIdx < 0) break
+                        audioFeeds++
+                        val inBuf = audioEncoder.getInputBuffer(inIdx)!!
+                        inBuf.clear()
+                        if (audioOffset >= pcmData.size) {
+                            audioEncoder.queueInputBuffer(inIdx, 0, 0, audioPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            audioInDone = true
+                        } else {
+                            val rawChunk = minOf(inBuf.remaining(), pcmData.size - audioOffset, 4096)
+                            val chunk = rawChunk and 1.inv()
+                            if (chunk <= 0) {
                                 audioEncoder.queueInputBuffer(inIdx, 0, 0, audioPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                                 audioInDone = true
                             } else {
-                                val chunk = minOf(inBuf.remaining(), pcmData.size - audioOffset, 4096)
                                 inBuf.put(pcmData, audioOffset, chunk)
                                 audioEncoder.queueInputBuffer(inIdx, 0, chunk, audioPtsUs, 0)
                                 audioOffset += chunk
@@ -176,35 +191,25 @@ object StillOrGifToMp4Encoder {
                             }
                         }
                     }
-                    while (true) {
-                        val aIdx = audioEncoder.dequeueOutputBuffer(aInfo, 0L)
+                    while (!audioOutDone) {
+                        val aIdx = audioEncoder.dequeueOutputBuffer(aInfo, if (audioInDone && videoOutDone) 5_000L else 0L)
                         if (aIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             audioTrackIndex = muxer.addTrack(audioEncoder.outputFormat)
-                            maybeStartMuxer()
-                            if (muxerStarted) {
-                                for ((b, inf) in pendingVideoSamples) {
-                                    muxer.writeSampleData(videoTrackIndex, ByteBuffer.wrap(b), inf)
-                                }
-                                pendingVideoSamples.clear()
-                                for ((b, inf) in pendingAudioSamples) {
-                                    muxer.writeSampleData(audioTrackIndex, ByteBuffer.wrap(b), inf)
-                                }
-                                pendingAudioSamples.clear()
-                            }
+                            maybeStartAndFlushMuxer()
                         } else if (aIdx >= 0) {
                             val buf = audioEncoder.getOutputBuffer(aIdx)!!
                             val isCfg = (aInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
                             if (!isCfg && aInfo.size > 0) {
                                 buf.position(aInfo.offset)
                                 buf.limit(aInfo.offset + aInfo.size)
+                                val copyInfo = MediaCodec.BufferInfo().apply {
+                                    set(0, aInfo.size, aInfo.presentationTimeUs.coerceAtLeast(0L), aInfo.flags)
+                                }
                                 if (muxerStarted) {
-                                    muxer.writeSampleData(audioTrackIndex, buf, aInfo)
+                                    muxer.writeSampleData(audioTrackIndex, buf, copyInfo)
                                 } else {
                                     val bytes = ByteArray(aInfo.size)
                                     buf.get(bytes)
-                                    val copyInfo = MediaCodec.BufferInfo().apply {
-                                        set(0, aInfo.size, aInfo.presentationTimeUs, aInfo.flags)
-                                    }
                                     pendingAudioSamples.add(bytes to copyInfo)
                                 }
                             }
@@ -217,22 +222,41 @@ object StillOrGifToMp4Encoder {
                             break
                         }
                     }
-                } else if (muxerStarted && pendingVideoSamples.isNotEmpty()) {
-                    for ((b, inf) in pendingVideoSamples) {
-                        muxer.writeSampleData(videoTrackIndex, ByteBuffer.wrap(b), inf)
+                }
+
+                if (!videoInDone) {
+                    if (videoPtsUs >= totalUs) {
+                        videoEncoder.signalEndOfInputStream()
+                        videoInDone = true
+                        Log.i("StillOrGifToMp4Encoder", "Signaled video EOS after $videoPtsUs us")
+                    } else {
+                        while (frames.size > 1 && videoPtsUs >= frameSwitchAtUs) {
+                            currentFrameIdx = (currentFrameIdx + 1) % frames.size
+                            frameSwitchAtUs += frames[currentFrameIdx].durationMs.toLong().coerceAtLeast(8L) * 1000L
+                            activeBitmap = resolveFrameBitmap(frames[currentFrameIdx].rgba)
+                        }
+                        val canvas: Canvas = inputSurface.lockCanvas(null)
+                        try {
+                            canvas.drawBitmap(activeBitmap, 0f, 0f, paint)
+                        } finally {
+                            inputSurface.unlockCanvasAndPost(canvas)
+                        }
+                        videoPtsUs += stepUs
                     }
-                    pendingVideoSamples.clear()
                 }
             }
 
-            currentBitmap.recycle()
             if (muxerStarted) {
                 muxer.stop()
+                Log.i("StillOrGifToMp4Encoder", "Muxer stopped: writtenVideoFrames=$writtenVideoFrames")
             }
         } catch (e: Exception) {
             if (e is StikSoundException) throw e
             throw StikSoundException(StikSoundErrorCode.ENCODE_FAILED, "MP4 encode failed: ${e.message}", cause = e)
         } finally {
+            bitmapCache.values.forEach { it.recycle() }
+            bitmapCache.clear()
+            uncachedBitmap?.recycle()
             runCatching { inputSurface?.release() }
             runCatching { videoEncoder.stop() }
             runCatching { videoEncoder.release() }
@@ -250,7 +274,6 @@ object StillOrGifToMp4Encoder {
 
     private fun extractWavPcm(wavBytes: ByteArray): ByteArray {
         if (wavBytes.size <= 44) return ByteArray(0)
-        // Locate "data" chunk cleanly or skip standard 44-byte header
         var pos = 12
         val buf = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN)
         while (pos + 8 <= wavBytes.size) {

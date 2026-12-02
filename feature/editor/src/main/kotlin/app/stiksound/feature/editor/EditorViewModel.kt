@@ -2,6 +2,7 @@ package app.stiksound.feature.editor
 
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import app.stiksound.core.data.EphemeralJobManager
@@ -205,6 +206,7 @@ class EditorViewModel @Inject constructor(
                     }
                 }
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -217,6 +219,7 @@ class EditorViewModel @Inject constructor(
                 val (name, bytes) = storage.readUriBounded(uri, Limits.MAX_AUDIO_BYTES.toLong())
                 importAudioBytes(bytes, name, AudioSource(type = "local"))
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -238,6 +241,7 @@ class EditorViewModel @Inject constructor(
             try {
                 importClassicImageBytes(bytes, fileName)
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -252,6 +256,7 @@ class EditorViewModel @Inject constructor(
                 videoFile.delete()
                 finalizeVideoJob(ws, fileName)
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -267,6 +272,7 @@ class EditorViewModel @Inject constructor(
                     it.copy(toastMessage = context.getString(app.stiksound.core.ui.R.string.social_photo_imported_toast))
                 }
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -289,6 +295,7 @@ class EditorViewModel @Inject constructor(
                     ),
                 )
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -334,6 +341,7 @@ class EditorViewModel @Inject constructor(
                 importAudioBytes(rec.bytes, rec.name, AudioSource(type = "local"))
                 rec.file.delete()
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -359,6 +367,7 @@ class EditorViewModel @Inject constructor(
                     importClassicImageBytes(bytes, entry.sourceName, skipLibrarySave = true)
                 }
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -371,6 +380,7 @@ class EditorViewModel @Inject constructor(
                 val (_, bytes) = storage.readUriBounded(uri, Limits.MAX_PACKAGE_BYTES)
                 openProjectBytes(bytes)
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -385,6 +395,7 @@ class EditorViewModel @Inject constructor(
                 storage.writeBytesToDocumentUri(uri, zipBytes)
                 _uiState.update { it.copy(isBusy = false, toastMessage = "${state.manifest.project.name}.stiksound.zip") }
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -418,7 +429,7 @@ class EditorViewModel @Inject constructor(
             )
             val profile = if (transparent && state.manifest.export.profile == ExportProfileId.VIDEO_MP4) {
                 if (state.activeVideoJob != null || sticker?.animated == true) ExportProfileId.ANIMATED_WEBP else ExportProfileId.STANDARD_WEBP
-            } else if (!transparent && state.manifest.export.profile == ExportProfileId.STANDARD_WEBP) {
+            } else if (!transparent && (state.manifest.export.profile == ExportProfileId.STANDARD_WEBP || state.manifest.export.profile == ExportProfileId.ANIMATED_WEBP)) {
                 ExportProfileId.VIDEO_MP4
             } else {
                 state.manifest.export.profile
@@ -449,13 +460,10 @@ class EditorViewModel @Inject constructor(
             val assoc = state.manifest.associations.firstOrNull() ?: return@update state
             val gifMin = resolveGifMinMs(state.manifest.stickers.firstOrNull(), state.maxDurationMs)
             val safeRange = slideTrimWindow(startMs, endMs - startMs, audio.duration_ms, state.maxDurationMs)
-            val nextAssoc = assoc.copy(start_ms = safeRange.first, end_ms = maxOf(safeRange.second, minOf(audio.duration_ms, safeRange.first + gifMin)))
-            validateAudioTrim(
-                app.stiksound.core.domain.AudioTrimRange(nextAssoc.start_ms, nextAssoc.end_ms, nextAssoc.volume),
-                audio.duration_ms,
-                state.maxDurationMs,
-                gifMin,
-            )
+            val desiredSpan = maxOf(safeRange.second - safeRange.first, gifMin).coerceAtMost(minOf(audio.duration_ms, state.maxDurationMs))
+            val fixedStart = safeRange.first.coerceIn(0, (audio.duration_ms - desiredSpan).coerceAtLeast(0))
+            val fixedEnd = (fixedStart + desiredSpan).coerceAtMost(audio.duration_ms)
+            val nextAssoc = assoc.copy(start_ms = fixedStart, end_ms = fixedEnd)
             state.copy(
                 manifest = state.manifest.copy(associations = listOf(nextAssoc)),
                 readyArtifact = null,
@@ -534,6 +542,7 @@ class EditorViewModel @Inject constructor(
     }
 
     fun renderExport(profileOverride: ExportProfileId? = null, saveDirectlyToGallery: Boolean = false) {
+        Log.i("EditorViewModel", "renderExport start: override=$profileOverride save=$saveDirectlyToGallery")
         viewModelScope.launch {
             _uiState.update { it.copy(isBusy = true, activeError = null) }
             try {
@@ -588,6 +597,7 @@ class EditorViewModel @Inject constructor(
                     _uiState.update { it.copy(isBusy = false, readyArtifact = artifact) }
                 }
             } catch (e: Throwable) {
+                Log.e("EditorViewModel", "renderExport failed", e)
                 _uiState.update { it.copy(isBusy = false, activeError = e) }
             }
         }
@@ -862,7 +872,9 @@ class EditorViewModel @Inject constructor(
         val opened = archiveRepo.openProjectZip(zipBytes)
         val firstAudio = opened.manifest.audios.firstOrNull()
         val peaks = firstAudio?.let { aud ->
-            opened.assets[aud.file]?.let { bytes -> RustMediaBridge.probeAudio(bytes).peaks }
+            opened.assets[aud.file]?.let { bytes ->
+                runCatching { RustMediaBridge.probeAudio(bytes).peaks }.getOrNull()
+            }
         }
         val assoc = opened.manifest.associations.firstOrNull()
         val maxWindow = if (assoc != null && assoc.end_ms - assoc.start_ms <= 5_000) 5_000 else Limits.DEFAULT_VIDEO_MAX_AUDIO_MS
