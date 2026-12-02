@@ -1,0 +1,5 @@
+[bindings.kotlin]
+package_name = "app.stiksound.core.rustbridge.uniffi"
+cdylib_name = "stiksound_android_ffi"
+android = true
+generate_immutable_records = true

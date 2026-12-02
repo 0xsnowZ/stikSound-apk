@@ -1,0 +1,15 @@
+# Ignore build artifacts, local config, and native outputs
+.gradle/
+.kotlin/
+/build/
+**/build/
+local.properties
+*.iml
+.idea/
+*.keystore
+*.jks
+*.apk
+*.aab
+rust-core/target/
+core/rust-bridge/src/main/jniLibs/
+core/rust-bridge/src/main/kotlin/uniffi/
