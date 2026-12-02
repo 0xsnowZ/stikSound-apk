@@ -34,6 +34,7 @@ import app.stiksound.core.domain.clampVolume
 import app.stiksound.core.domain.defaultTrimForDuration
 import app.stiksound.core.domain.slideTrimWindow
 import app.stiksound.core.domain.validateAudioTrim
+import app.stiksound.core.media.BackgroundRemovalEngine
 import app.stiksound.core.media.Media3VideoProcessor
 import app.stiksound.core.media.MediaExporter
 import app.stiksound.core.media.MicRecorder
@@ -91,6 +92,10 @@ data class EditorUiState(
     val toastMessage: String? = null,
     val urlInput: String = "",
     val transparentBg: Boolean = false,
+    val sourceHasTransparentPixels: Boolean = false,
+    val hasBackgroundCutout: Boolean = false,
+    val cutoutOriginalSticker: StickerAsset? = null,
+    val cutoutOriginalBytes: ByteArray? = null,
     val myInstantsResults: List<MyInstantsSearchResult> = emptyList(),
     val myInstantsSearching: Boolean = false,
     val availableUpdate: AvailableRelease? = null,
@@ -110,6 +115,7 @@ class EditorViewModel @Inject constructor(
     private val micRecorder: MicRecorder,
     private val settings: SettingsDataStore,
     private val updateChecker: UpdateChecker,
+    private val bgRemover: BackgroundRemovalEngine,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EditorUiState(manifest = createBlankManifest()))
@@ -123,6 +129,7 @@ class EditorViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     init {
+        bgRemover.warmup()
         viewModelScope.launch {
             jobManager.recoverStaleJobs()
         }
@@ -421,18 +428,84 @@ class EditorViewModel @Inject constructor(
         }
     }
 
+    fun toggleBackgroundCutout() {
+        val state = _uiState.value
+        val currentSticker = state.manifest.stickers.firstOrNull() ?: return
+        if (state.hasBackgroundCutout) {
+            val origSticker = state.cutoutOriginalSticker
+            val origBytes = state.cutoutOriginalBytes
+            if (origSticker != null && origBytes != null) {
+                val nextAssets = state.assets.toMutableMap()
+                nextAssets.remove(currentSticker.file)
+                nextAssets[origSticker.file] = origBytes
+                val restoredSticker = origSticker.copy(edit = currentSticker.edit)
+                _uiState.update { cur ->
+                    val nextTransparent = cur.sourceHasTransparentPixels && cur.transparentBg
+                    val hasAudio = cur.manifest.audios.isNotEmpty()
+                    val nextProfile = if (!nextTransparent && (hasAudio || restoredSticker.animated)) {
+                        ExportProfileId.VIDEO_MP4
+                    } else {
+                        cur.manifest.export.profile
+                    }
+                    cur.copy(
+                        manifest = cur.manifest.copy(
+                            project = cur.manifest.project.copy(updated_at = nowUtc()),
+                            stickers = listOf(restoredSticker),
+                            export = cur.manifest.export.copy(profile = nextProfile),
+                        ),
+                        assets = nextAssets,
+                        hasBackgroundCutout = false,
+                        cutoutOriginalSticker = null,
+                        cutoutOriginalBytes = null,
+                        transparentBg = nextTransparent,
+                        readyArtifact = null,
+                    )
+                }
+            }
+            return
+        }
+        removeBackgroundAndApply(targetTransparent = true, targetHex = null)
+    }
+
     fun selectTransparentMatte(transparent: Boolean, hex: String? = null) {
+        val state = _uiState.value
+        val sticker = state.manifest.stickers.firstOrNull()
+        if (state.activeVideoJob == null &&
+            sticker != null &&
+            !sticker.animated &&
+            !state.sourceHasTransparentPixels &&
+            !state.hasBackgroundCutout
+        ) {
+            removeBackgroundAndApply(targetTransparent = transparent, targetHex = hex)
+            return
+        }
+        applyMatteState(transparent = transparent, hex = hex)
+    }
+
+    private fun applyMatteState(transparent: Boolean, hex: String? = null) {
         _uiState.update { state ->
             val sticker = state.manifest.stickers.firstOrNull()
+            val resolvedHex = hex ?: sticker?.edit?.matte_color ?: Limits.DEFAULT_MATTE_COLOR
             val nextSticker = sticker?.copy(
-                edit = sticker.edit.copy(matte_color = hex ?: sticker.edit.matte_color ?: Limits.DEFAULT_MATTE_COLOR),
+                edit = sticker.edit.copy(matte_color = resolvedHex),
             )
-            val profile = if (transparent && state.manifest.export.profile == ExportProfileId.VIDEO_MP4) {
-                if (state.activeVideoJob != null || sticker?.animated == true) ExportProfileId.ANIMATED_WEBP else ExportProfileId.STANDARD_WEBP
-            } else if (!transparent && (state.manifest.export.profile == ExportProfileId.STANDARD_WEBP || state.manifest.export.profile == ExportProfileId.ANIMATED_WEBP)) {
-                ExportProfileId.VIDEO_MP4
+            val hasAudio = state.manifest.audios.isNotEmpty()
+            val isAnimated = state.activeVideoJob != null || sticker?.animated == true
+            val profile = if (transparent) {
+                if (state.manifest.export.profile == ExportProfileId.VIDEO_MP4) {
+                    if (isAnimated) ExportProfileId.ANIMATED_WEBP else ExportProfileId.STANDARD_WEBP
+                } else {
+                    state.manifest.export.profile
+                }
             } else {
-                state.manifest.export.profile
+                when {
+                    (isAnimated || hasAudio) && (state.manifest.export.profile == ExportProfileId.STANDARD_WEBP || state.manifest.export.profile == ExportProfileId.ANIMATED_WEBP) ->
+                        ExportProfileId.VIDEO_MP4
+                    !isAnimated && !hasAudio ->
+                        ExportProfileId.STANDARD_WEBP
+                    else ->
+                        state.manifest.export.profile
+                }
             }
             state.copy(
                 transparentBg = transparent,
@@ -442,6 +515,73 @@ class EditorViewModel @Inject constructor(
                 ),
                 readyArtifact = null,
             )
+        }
+    }
+
+    private fun removeBackgroundAndApply(targetTransparent: Boolean, targetHex: String?) {
+        val snapshot = _uiState.value
+        val sticker = snapshot.manifest.stickers.firstOrNull() ?: return
+        val sourceBytes = snapshot.cutoutOriginalBytes ?: snapshot.assets[sticker.file] ?: return
+        if (sticker.animated) {
+            applyMatteState(transparent = targetTransparent, hex = targetHex)
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    busyMessage = context.getString(app.stiksound.core.ui.R.string.bg_removing_status),
+                    activeError = null,
+                    readyArtifact = null,
+                )
+            }
+            try {
+                val cutoutPng = bgRemover.removeBackground(sourceBytes)
+                val probe = RustMediaBridge.probeImage(cutoutPng)
+                val cutoutFile = "assets/${genId("stk")}.png"
+
+                _uiState.update { cur ->
+                    val currentSticker = cur.manifest.stickers.firstOrNull() ?: sticker
+                    val nextAssets = cur.assets.toMutableMap()
+                    nextAssets.remove(currentSticker.file)
+                    nextAssets[cutoutFile] = cutoutPng
+
+                    val resolvedHex = targetHex ?: currentSticker.edit.matte_color ?: Limits.DEFAULT_MATTE_COLOR
+                    val cutoutSticker = currentSticker.copy(
+                        file = cutoutFile,
+                        format = StickerFormat.PNG,
+                        width = probe.width,
+                        height = probe.height,
+                        has_alpha = true,
+                        edit = currentSticker.edit.copy(matte_color = resolvedHex),
+                    )
+                    val hasAudio = cur.manifest.audios.isNotEmpty()
+                    val nextProfile = when {
+                        targetTransparent -> ExportProfileId.STANDARD_WEBP
+                        hasAudio -> ExportProfileId.VIDEO_MP4
+                        else -> ExportProfileId.STANDARD_WEBP
+                    }
+                    cur.copy(
+                        manifest = cur.manifest.copy(
+                            project = cur.manifest.project.copy(updated_at = nowUtc()),
+                            stickers = listOf(cutoutSticker),
+                            export = cur.manifest.export.copy(profile = nextProfile),
+                        ),
+                        assets = nextAssets,
+                        hasBackgroundCutout = true,
+                        cutoutOriginalSticker = cur.cutoutOriginalSticker ?: sticker,
+                        cutoutOriginalBytes = cur.cutoutOriginalBytes ?: sourceBytes,
+                        transparentBg = targetTransparent,
+                        isBusy = false,
+                        busyMessage = null,
+                        readyArtifact = null,
+                    )
+                }
+            } catch (e: Throwable) {
+                Log.e("EditorViewModel", "Background removal failed", e)
+                _uiState.update { it.copy(isBusy = false, busyMessage = null, activeError = e) }
+            }
         }
     }
 
@@ -586,6 +726,7 @@ class EditorViewModel @Inject constructor(
                         audioBytes = audioBytes,
                         profileOverride = profileOverride,
                         maxWindowMsOverride = state.maxDurationMs,
+                        applyMatteBackground = !state.transparentBg,
                     )
                 }
 
@@ -744,12 +885,19 @@ class EditorViewModel @Inject constructor(
             active_association_id = assoc?.id,
         )
 
+        val hasAlphaPx = bgRemover.hasTransparentPixels(bytes, animatedHint = probe.animated)
         _uiState.update {
             it.copy(
                 manifest = updatedManifest,
                 assets = nextAssets,
                 activeVideoJob = null,
+                sourceHasTransparentPixels = hasAlphaPx,
+                hasBackgroundCutout = false,
+                cutoutOriginalSticker = null,
+                cutoutOriginalBytes = null,
+                transparentBg = false,
                 isBusy = false,
+                busyMessage = null,
                 readyArtifact = null,
             )
         }
@@ -832,6 +980,11 @@ class EditorViewModel @Inject constructor(
             }
 
             _uiState.update {
+                val nextProfile = if (!it.transparentBg && state.manifest.export.profile == ExportProfileId.STANDARD_WEBP) {
+                    ExportProfileId.VIDEO_MP4
+                } else {
+                    state.manifest.export.profile
+                }
                 it.copy(
                     manifest = state.manifest.copy(
                         project = state.manifest.project.copy(updated_at = nowUtc()),
@@ -839,6 +992,7 @@ class EditorViewModel @Inject constructor(
                         audios = listOf(asset),
                         associations = if (assoc != null) listOf(assoc) else emptyList(),
                         active_association_id = assoc?.id,
+                        export = state.manifest.export.copy(profile = nextProfile),
                     ),
                     assets = nextAssets,
                     waveformPeaks = probed.peaks,
@@ -879,6 +1033,11 @@ class EditorViewModel @Inject constructor(
         val assoc = opened.manifest.associations.firstOrNull()
         val maxWindow = if (assoc != null && assoc.end_ms - assoc.start_ms <= 5_000) 5_000 else Limits.DEFAULT_VIDEO_MAX_AUDIO_MS
 
+        val openedSticker = opened.manifest.stickers.firstOrNull()
+        val hasAlphaPx = openedSticker?.let { stk ->
+            opened.assets[stk.file]?.let { bgRemover.hasTransparentPixels(it, animatedHint = stk.animated) }
+        } ?: false
+
         _uiState.update {
             it.copy(
                 manifest = opened.manifest,
@@ -886,7 +1045,13 @@ class EditorViewModel @Inject constructor(
                 waveformPeaks = peaks,
                 activeVideoJob = null,
                 maxDurationMs = maxWindow,
+                sourceHasTransparentPixels = hasAlphaPx,
+                hasBackgroundCutout = false,
+                cutoutOriginalSticker = null,
+                cutoutOriginalBytes = null,
+                transparentBg = false,
                 isBusy = false,
+                busyMessage = null,
                 readyArtifact = null,
             )
         }

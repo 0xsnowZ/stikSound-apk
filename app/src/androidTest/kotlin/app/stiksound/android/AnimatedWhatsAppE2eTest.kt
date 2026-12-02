@@ -1,11 +1,16 @@
 package app.stiksound.android
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -28,6 +33,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -262,6 +268,135 @@ class AnimatedWhatsAppE2eTest {
         }
     }
 
+    @Test
+    fun opaqueImageRemoveAndChangeBackgroundWorksForWebpAndMp4() {
+        val context = composeRule.activity
+        val viewModel = ViewModelProvider(context)[EditorViewModel::class.java]
+        val exportDesc = "Preview and copy. Pasting it in the chat sends it as a video (Ctrl+V)"
+
+        // Build an opaque 400x400 JPEG with light wall backdrop and centered foreground silhouette
+        val bmp = Bitmap.createBitmap(400, 400, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        canvas.drawColor(android.graphics.Color.rgb(232, 236, 242))
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.rgb(30, 35, 45) }
+        canvas.drawCircle(200f, 130f, 65f, paint)
+        canvas.drawRect(105f, 180f, 295f, 395f, paint)
+        val jpgBytes = ByteArrayOutputStream().use { out ->
+            bmp.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            out.toByteArray()
+        }
+        bmp.recycle()
+
+        val jpgFile = File(context.cacheDir, "e2e_opaque_portrait.jpg").apply { writeBytes(jpgBytes) }
+        val wavFile = File(context.cacheDir, "e2e_bg_sound.wav").apply { writeBytes(buildPcmWav(durationMs = 3_000)) }
+        val jpgUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", jpgFile)
+        val wavUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", wavFile)
+
+        try {
+            viewModel.handleVisualUri(jpgUri)
+            waitForConditionOrError(viewModel, timeoutMillis = 15_000) {
+                viewModel.uiState.value.manifest.stickers.isNotEmpty() && !viewModel.uiState.value.isBusy
+            }
+            assertFalse(viewModel.uiState.value.sourceHasTransparentPixels)
+            assertFalse(viewModel.uiState.value.hasBackgroundCutout)
+
+            // Verify all background controls render cleanly without clipping ("Remove BG", "Transparent", "White", "Black", "Color")
+            composeRule.onNodeWithText("Remove BG").assertIsDisplayed()
+            composeRule.onNodeWithText("Transparent").assertIsDisplayed()
+            composeRule.onNodeWithText("White").assertIsDisplayed()
+            composeRule.onNodeWithText("Black").assertIsDisplayed()
+            composeRule.onNodeWithText("Color").assertIsDisplayed()
+
+            // 1. Remove background via "Remove BG" chip -> transparent PNG cutout
+            composeRule.onNodeWithText("Remove BG").performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 30_000) {
+                viewModel.uiState.value.hasBackgroundCutout && !viewModel.uiState.value.isBusy
+            }
+            assertTrue(viewModel.uiState.value.transparentBg)
+            composeRule.onNodeWithText("Restore BG").assertIsDisplayed()
+
+            val cutoutSticker = viewModel.uiState.value.manifest.stickers.first()
+            val cutoutBytes = checkNotNull(viewModel.uiState.value.assets[cutoutSticker.file])
+            val decodedCutout = BitmapFactory.decodeByteArray(cutoutBytes, 0, cutoutBytes.size)
+            try {
+                assertEquals(0, android.graphics.Color.alpha(decodedCutout.getPixel(5, 5)))
+                assertEquals(255, android.graphics.Color.alpha(decodedCutout.getPixel(decodedCutout.width / 2, decodedCutout.height / 2)))
+            } finally {
+                decodedCutout.recycle()
+            }
+
+            // 2. Change background to Black WITHOUT audio -> Static WebP export remains enabled and bakes #000000 backdrop
+            composeRule.onNodeWithText("Black").performClick()
+            assertFalse(viewModel.uiState.value.transparentBg)
+            assertEquals("#000000", viewModel.uiState.value.manifest.stickers.first().edit.matte_color)
+            assertEquals(ExportProfileId.STANDARD_WEBP, viewModel.uiState.value.manifest.export.profile)
+            composeRule.onNodeWithContentDescription(exportDesc).assertIsEnabled()
+
+            composeRule.onNodeWithContentDescription(exportDesc).performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 30_000) {
+                viewModel.uiState.value.readyArtifact?.profile == ExportProfileId.STANDARD_WEBP && !viewModel.uiState.value.isBusy
+            }
+            val blackWebp = checkNotNull(viewModel.uiState.value.readyArtifact).bytes
+            val decodedBlackWebp = BitmapFactory.decodeByteArray(blackWebp, 0, blackWebp.size)
+            try {
+                val corner = decodedBlackWebp.getPixel(4, 4)
+                assertEquals(255, android.graphics.Color.alpha(corner))
+                assertTrue(android.graphics.Color.red(corner) <= 10)
+                assertTrue(android.graphics.Color.green(corner) <= 10)
+                assertTrue(android.graphics.Color.blue(corner) <= 10)
+            } finally {
+                decodedBlackWebp.recycle()
+            }
+
+            // 3. Switch back to Transparent & export -> Transparent Static WebP
+            composeRule.onNodeWithText("Back").performClick()
+            composeRule.onNodeWithText("Transparent").performClick()
+            composeRule.onNodeWithContentDescription(exportDesc).performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 30_000) {
+                viewModel.uiState.value.readyArtifact?.profile == ExportProfileId.STANDARD_WEBP && !viewModel.uiState.value.isBusy
+            }
+            val transparentWebp = checkNotNull(viewModel.uiState.value.readyArtifact).bytes
+            val validTransparent = RustMediaBridge.validateWhatsappWebp(transparentWebp, requireAnimated = false)
+            assertEquals(512, validTransparent.width.toInt())
+
+            // 4. Add audio & change background to White -> VIDEO_MP4 export
+            composeRule.onNodeWithText("Back").performClick()
+            viewModel.handleAudioUri(wavUri)
+            waitForConditionOrError(viewModel, timeoutMillis = 15_000) {
+                viewModel.uiState.value.manifest.audios.isNotEmpty() && !viewModel.uiState.value.isBusy
+            }
+            composeRule.onNodeWithText("White").performClick()
+            assertEquals(ExportProfileId.VIDEO_MP4, viewModel.uiState.value.manifest.export.profile)
+            composeRule.onNodeWithContentDescription(exportDesc).performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 90_000) {
+                viewModel.uiState.value.readyArtifact?.profile == ExportProfileId.VIDEO_MP4 && !viewModel.uiState.value.isBusy
+            }
+            val mp4File = File(context.cacheDir, "e2e_cutout_white.mp4").apply {
+                writeBytes(checkNotNull(viewModel.uiState.value.readyArtifact).bytes)
+            }
+            try {
+                verifyMp4TracksAndDuration(mp4File, expectedWidth = 400, expectedHeight = 400, expectedMs = 3_000)
+            } finally {
+                mp4File.delete()
+            }
+
+            // 5. Restore original background & verify direct "Black" tap on opaque image auto-removes + changes BG
+            composeRule.onNodeWithText("Back").performClick()
+            composeRule.onNodeWithText("Restore BG").performClick()
+            assertFalse(viewModel.uiState.value.hasBackgroundCutout)
+            composeRule.onNodeWithText("Black").performClick()
+            waitForConditionOrError(viewModel, timeoutMillis = 30_000) {
+                viewModel.uiState.value.hasBackgroundCutout && !viewModel.uiState.value.isBusy
+            }
+            assertFalse(viewModel.uiState.value.transparentBg)
+            assertEquals("#000000", viewModel.uiState.value.manifest.stickers.first().edit.matte_color)
+        } finally {
+            jpgFile.delete()
+            wavFile.delete()
+            viewModel.resetWorkspace()
+        }
+    }
+
     private fun waitForConditionOrError(
         viewModel: EditorViewModel,
         timeoutMillis: Long = 60_000,
@@ -306,8 +441,10 @@ class AnimatedWhatsAppE2eTest {
                 frameCount++
                 extractor.advance()
             }
-            assertTrue("Expected >= 60 video frames for 5s @ 24fps, got $frameCount", frameCount >= 60)
-            assertTrue("Expected last video PTS >= 4_500_000us, got $lastVideoPtsUs", lastVideoPtsUs >= 4_500_000L)
+            val minFrames = ((expectedMs * 24) / 1000 * 0.5).toInt().coerceAtLeast(10)
+            val minPtsUs = (expectedMs.toLong() * 1000L - 500_000L).coerceAtLeast(500_000L)
+            assertTrue("Expected >= $minFrames video frames for ${expectedMs}ms @ 24fps, got $frameCount", frameCount >= minFrames)
+            assertTrue("Expected last video PTS >= ${minPtsUs}us, got $lastVideoPtsUs", lastVideoPtsUs >= minPtsUs)
         } finally {
             runCatching { retriever.release() }
             runCatching { extractor.release() }

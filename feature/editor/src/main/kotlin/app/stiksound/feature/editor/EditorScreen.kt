@@ -51,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -96,6 +97,7 @@ import app.stiksound.feature.library.LibraryScreen
 import app.stiksound.feature.whatsapp.WhatsAppPacksDialog
 import coil3.ImageLoader
 import coil3.compose.rememberAsyncImagePainter
+import coil3.request.ImageRequest
 import coil3.gif.AnimatedImageDecoder
 import coil3.gif.GifDecoder
 import kotlinx.coroutines.delay
@@ -622,7 +624,8 @@ fun EditorRoute(
                 }
             } else if (classicSticker != null) {
                 val bytes = state.assets[classicSticker.file]
-                val matte = if (state.transparentBg) null else Color(parseMatteHexRgb(classicSticker.edit.matte_color))
+                val hasTransparency = state.sourceHasTransparentPixels || state.hasBackgroundCutout
+                val matte = if (state.transparentBg || !hasTransparency) null else Color(parseMatteHexRgb(classicSticker.edit.matte_color))
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -645,12 +648,20 @@ fun EditorRoute(
                         modifier = Modifier.size(260.dp),
                     ) { stageMod ->
                         if (bytes != null) {
-                            Image(
-                                painter = rememberAsyncImagePainter(model = bytes, imageLoader = imageLoader),
-                                contentDescription = classicSticker.source_name,
-                                contentScale = ContentScale.FillBounds,
-                                modifier = stageMod,
-                            )
+                            key(classicSticker.file, bytes.size, state.hasBackgroundCutout) {
+                                val req = remember(classicSticker.file, bytes.size, state.hasBackgroundCutout) {
+                                    ImageRequest.Builder(context)
+                                        .data(bytes)
+                                        .memoryCacheKey("${classicSticker.file}_${bytes.size}_${state.hasBackgroundCutout}")
+                                        .build()
+                                }
+                                Image(
+                                    painter = rememberAsyncImagePainter(model = req, imageLoader = imageLoader),
+                                    contentDescription = classicSticker.source_name,
+                                    contentScale = ContentScale.FillBounds,
+                                    modifier = stageMod,
+                                )
+                            }
                         }
                     }
 
@@ -658,6 +669,10 @@ fun EditorRoute(
                         transparentSelected = state.transparentBg,
                         allowTransparent = true,
                         matteHex = classicSticker.edit.matte_color ?: Limits.DEFAULT_MATTE_COLOR,
+                        hasCutout = state.hasBackgroundCutout,
+                        hasTransparency = hasTransparency,
+                        canRemoveBackground = !classicSticker.animated,
+                        onToggleCutout = viewModel::toggleBackgroundCutout,
                         onSelectTransparent = { viewModel.selectTransparentMatte(true) },
                         onSelectMatteHex = { hex -> viewModel.selectTransparentMatte(false, hex) },
                     )
@@ -699,7 +714,15 @@ fun EditorRoute(
                         .background(StikColors.Bg.copy(alpha = 0.65f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    CircularProgressIndicator(color = StikColors.Accent)
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        CircularProgressIndicator(color = StikColors.Accent)
+                        state.busyMessage?.let { msg ->
+                            Text(msg, color = StikColors.Text, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
                 }
             }
         }
@@ -941,12 +964,14 @@ private fun ReadyPreviewCard(
                 )
             } else if (isWebp) {
                 CheckerboardBackground(modifier = Modifier.fillMaxSize())
-                Image(
-                    painter = rememberAsyncImagePainter(model = artifact.bytes, imageLoader = imageLoader),
-                    contentDescription = artifact.fileName,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                key(artifact.fileName, artifact.bytes.size) {
+                    Image(
+                        painter = rememberAsyncImagePainter(model = artifact.bytes, imageLoader = imageLoader),
+                        contentDescription = artifact.fileName,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             } else {
                 Text(artifact.fileName, color = StikColors.Text, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center, modifier = Modifier.padding(12.dp))
             }

@@ -30,6 +30,8 @@ dependencies {
     api(libs.androidx.media3.common)
 
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.mlkit.segmentation.selfie)
+    implementation(libs.mlkit.subject.segmentation)
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
 

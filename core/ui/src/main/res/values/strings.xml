@@ -15,6 +15,9 @@
     <string name="mode_white">White</string>
     <string name="mode_black">Black</string>
     <string name="mode_custom">Color</string>
+    <string name="remove_bg_btn">Remove BG</string>
+    <string name="restore_bg_btn">Restore BG</string>
+    <string name="bg_removing_status">Removing background…</string>
     <string name="hover_crop_hint">Move mouse to frame 1:1</string>
     <string name="download_choose_format">Choose download format:</string>
     <string name="download_fmt_mp4">MP4 video (5s or 10s · square · with audio)</string>

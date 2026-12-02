@@ -7,6 +7,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -49,57 +51,71 @@ private val PRESET_SWATCHES = listOf(
     "#8B5CF6",
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MatteSelectorBar(
     transparentSelected: Boolean,
     allowTransparent: Boolean,
     matteHex: String,
+    hasCutout: Boolean = false,
+    hasTransparency: Boolean = true,
+    canRemoveBackground: Boolean = false,
+    onToggleCutout: () -> Unit = {},
     onSelectTransparent: () -> Unit,
     onSelectMatteHex: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var colorDialogOpen by remember { mutableStateOf(false) }
+    val backdropActive = hasTransparency || hasCutout
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-        verticalAlignment = Alignment.CenterVertically,
+    FlowRow(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
     ) {
         Text(
             text = stringResource(R.string.transparency_label),
             color = StikColors.Muted,
             fontSize = 12.sp,
+            modifier = Modifier.align(Alignment.CenterVertically),
         )
+
+        if (canRemoveBackground || hasCutout) {
+            MatteChip(
+                label = stringResource(if (hasCutout) R.string.restore_bg_btn else R.string.remove_bg_btn),
+                selected = hasCutout,
+                onClick = onToggleCutout,
+            )
+        }
 
         if (allowTransparent) {
             MatteChip(
                 label = stringResource(R.string.mode_transparent),
-                selected = transparentSelected,
+                selected = backdropActive && transparentSelected,
                 onClick = onSelectTransparent,
             )
         }
 
         MatteChip(
             label = stringResource(R.string.mode_white),
-            selected = !transparentSelected && matteHex.equals("#FFFFFF", ignoreCase = true),
+            selected = backdropActive && !transparentSelected && matteHex.equals("#FFFFFF", ignoreCase = true),
             onClick = { onSelectMatteHex("#FFFFFF") },
         )
 
         MatteChip(
             label = stringResource(R.string.mode_black),
-            selected = !transparentSelected && matteHex.equals("#000000", ignoreCase = true),
+            selected = backdropActive && !transparentSelected && matteHex.equals("#000000", ignoreCase = true),
             onClick = { onSelectMatteHex("#000000") },
         )
 
-        val isCustom = !transparentSelected &&
+        val isCustom = backdropActive &&
+            !transparentSelected &&
             !matteHex.equals("#FFFFFF", ignoreCase = true) &&
             !matteHex.equals("#000000", ignoreCase = true)
 
         Row(
             modifier = Modifier
-                .defaultMinSize(minHeight = 40.dp)
+                .defaultMinSize(minHeight = 36.dp)
                 .clip(RoundedCornerShape(999.dp))
                 .background(StikColors.Surface)
                 .border(
@@ -108,13 +124,13 @@ fun MatteSelectorBar(
                     shape = RoundedCornerShape(999.dp),
                 )
                 .clickable { colorDialogOpen = true }
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .size(16.dp)
+                    .size(14.dp)
                     .clip(CircleShape)
                     .background(Color(parseMatteHexRgb(matteHex)))
                     .border(1.dp, StikColors.Border, CircleShape),
@@ -148,7 +164,7 @@ private fun MatteChip(
 ) {
     Box(
         modifier = Modifier
-            .defaultMinSize(minHeight = 40.dp)
+            .defaultMinSize(minHeight = 36.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(StikColors.Surface)
             .border(
@@ -157,7 +173,7 @@ private fun MatteChip(
                 shape = RoundedCornerShape(999.dp),
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(

@@ -40,6 +40,7 @@ class MediaExporter @Inject constructor(
         audioBytes: ByteArray?,
         profileOverride: ExportProfileId? = null,
         maxWindowMsOverride: Int? = null,
+        applyMatteBackground: Boolean = false,
     ): ExportArtifact = withContext(Dispatchers.IO) {
         val profile = profileOverride ?: manifest.export.profile
         if (profile == ExportProfileId.NATIVE_SOUND_STICKER) {
@@ -67,7 +68,7 @@ class MediaExporter @Inject constructor(
                     cropY = cropY,
                     cropZoom = cropZoom,
                     forceExact512 = true,
-                    matteHex = null,
+                    matteHex = if (applyMatteBackground) matte else null,
                 )
                 val webp = encodeStaticWebpWithLossyFallback(frame)
                 ExportArtifact(profile, "$safeName-sticker.webp", "image/webp", webp)
@@ -100,9 +101,31 @@ class MediaExporter @Inject constructor(
                     val cap = (maxWindowMsOverride ?: profile.maxAudioMs).coerceIn(Limits.MIN_TRIM_DURATION_MS, profile.maxAudioMs)
                     val animStart = sticker.edit.video_start_ms ?: 0
                     val animEnd = (sticker.edit.video_end_ms ?: (animStart + cap)).coerceAtMost(animStart + cap)
-                    RustMediaBridge.encodeAnimatedWebpFromGif(stickerBytes, cropX, cropY, cropZoom, animStart, animEnd)
+                    if (applyMatteBackground) {
+                        val decoded = RustMediaBridge.decodeGifCroppedFrames(
+                            gifBytes = stickerBytes,
+                            cropX = cropX,
+                            cropY = cropY,
+                            cropZoom = cropZoom,
+                            forceExact512 = true,
+                            targetDurationMs = (animEnd - animStart).coerceAtLeast(Limits.MIN_TRIM_DURATION_MS),
+                        )
+                        val matted = decoded.map { f ->
+                            TimedRgbaFrame(compositeRgbaBytesOnMatte(f.rgba, matte), f.durationMs)
+                        }
+                        RustMediaBridge.encodeAnimatedWebpFromFrames(matted)
+                    } else {
+                        RustMediaBridge.encodeAnimatedWebpFromGif(stickerBytes, cropX, cropY, cropZoom, animStart, animEnd)
+                    }
                 } else {
-                    val frame = RustMediaBridge.renderCroppedStickerRgba(stickerBytes, cropX, cropY, cropZoom, true, null)
+                    val frame = RustMediaBridge.renderCroppedStickerRgba(
+                        stickerBytes,
+                        cropX,
+                        cropY,
+                        cropZoom,
+                        true,
+                        if (applyMatteBackground) matte else null,
+                    )
                     encodeStaticWebpWithLossyFallback(frame)
                 }
 
