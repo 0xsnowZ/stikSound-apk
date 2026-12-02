@@ -886,9 +886,17 @@ class EditorViewModel @Inject constructor(
         )
 
         val hasAlphaPx = bgRemover.hasTransparentPixels(bytes, animatedHint = probe.animated)
+        val resolvedProfile = when {
+            existingAudio != null -> ExportProfileId.VIDEO_MP4
+            probe.animated -> if (prev.manifest.export.profile == ExportProfileId.ANIMATED_WEBP) ExportProfileId.ANIMATED_WEBP else ExportProfileId.VIDEO_MP4
+            else -> ExportProfileId.STANDARD_WEBP
+        }
+        val finalManifest = updatedManifest.copy(
+            export = updatedManifest.export.copy(profile = resolvedProfile),
+        )
         _uiState.update {
             it.copy(
-                manifest = updatedManifest,
+                manifest = finalManifest,
                 assets = nextAssets,
                 activeVideoJob = null,
                 sourceHasTransparentPixels = hasAlphaPx,

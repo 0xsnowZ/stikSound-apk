@@ -112,24 +112,26 @@ class BackgroundRemovalEngine @Inject constructor(
         try {
             val width = workBmp.width
             val height = workBmp.height
-            val inputImage = InputImage.fromBitmap(workBmp, 0)
+            val inputImage = runCatching { InputImage.fromBitmap(workBmp, 0) }
+                .onFailure { err -> Log.w("BackgroundRemoval", "InputImage.fromBitmap failed: ${err.message}", err) }
+                .getOrNull()
 
             var maskPair: ConfidenceMaskResult? = null
             var attemptedSubject = false
 
             // Tier 1: If Play Services universal Subject Segmentation is already downloaded, prefer it first.
-            if (isPlayServicesReady() && isSubjectModuleAvailable()) {
+            if (inputImage != null && isPlayServicesReady() && isSubjectModuleAvailable()) {
                 attemptedSubject = true
                 maskPair = trySubjectSegmentation(inputImage, width, height)
             }
 
             // Tier 2: Always-offline bundled ML Kit Selfie Segmentation (~150ms, works with zero Play Services).
-            if (maskPair == null) {
+            if (inputImage != null && maskPair == null) {
                 maskPair = trySelfieSegmentation(inputImage)
             }
 
             // Tier 3: If Selfie didn't find a person and Subject wasn't tried yet, try quick on-demand download.
-            if (maskPair == null && !attemptedSubject && isPlayServicesReady() && tryInstallSubjectModuleQuick()) {
+            if (inputImage != null && maskPair == null && !attemptedSubject && isPlayServicesReady() && tryInstallSubjectModuleQuick()) {
                 maskPair = trySubjectSegmentation(inputImage, width, height)
             }
 

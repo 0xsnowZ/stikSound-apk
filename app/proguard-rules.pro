@@ -20,3 +20,23 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn javax.annotation.**
+
+# Firebase Components / ML Kit ComponentRegistrar (R8 Full Mode strips constructors without members block)
+-keep class * implements com.google.firebase.components.ComponentRegistrar {
+    <init>();
+    java.util.List getComponents();
+}
+-keepclassmembers class * implements com.google.firebase.components.ComponentRegistrar {
+    <init>();
+    java.util.List getComponents();
+}
+-keepattributes Signature,InnerClasses,EnclosingMethod
+
+# ML Kit, MediaPipe, and Xeno JNI classes invoked by libxeno_native.so and reflection
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.mediapipe.** { *; }
+-keep class com.google.research.xeno.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_mediapipe.** { *; }
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.mediapipe.**
+-dontwarn com.google.research.xeno.**
