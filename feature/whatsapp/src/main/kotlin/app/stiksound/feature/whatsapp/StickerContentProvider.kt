@@ -108,6 +108,9 @@ class StickerContentProvider : ContentProvider() {
         val cursor = MatrixCursor(PACK_COLUMNS)
         for (item in packs) {
             val p = item.pack
+            val version = ((p.updatedAt.hashCode().toLong() and 0x7FFFFFFFL) + item.stickers.size.toLong())
+                .coerceAtLeast(1L)
+                .toString()
             cursor.addRow(
                 arrayOf<Any?>(
                     p.packId,
@@ -116,8 +119,8 @@ class StickerContentProvider : ContentProvider() {
                     p.trayIconFile,
                     "",
                     "",
-                    "1",
-                    0,
+                    version,
+                    1,
                     if (p.animated) 1 else 0,
                     "",
                     "",

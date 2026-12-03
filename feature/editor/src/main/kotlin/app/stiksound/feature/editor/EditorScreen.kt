@@ -27,8 +27,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
@@ -536,6 +538,15 @@ fun EditorRoute(
                         }
                     },
                     onSave = viewModel::saveReadyToGallery,
+                    onQuickSendToWhatsApp = {
+                        scope.launch {
+                            val isAnim = ready.profile == ExportProfileId.ANIMATED_WEBP
+                            val intent = viewModel.prepareQuickWhatsAppStickerIntent(ready.bytes, isAnim)
+                            if (intent != null) {
+                                context.startActivity(intent)
+                            }
+                        }
+                    },
                     onAddToWhatsApp = {
                         whatsAppPendingBytes = ready.bytes
                         whatsAppPendingAnimated = ready.profile == ExportProfileId.ANIMATED_WEBP
@@ -676,6 +687,38 @@ fun EditorRoute(
                         onSelectTransparent = { viewModel.selectTransparentMatte(true) },
                         onSelectMatteHex = { hex -> viewModel.selectTransparentMatte(false, hex) },
                     )
+                    if (hasAudio && (state.transparentBg ||
+                            state.manifest.export.profile == ExportProfileId.STANDARD_WEBP ||
+                            state.manifest.export.profile == ExportProfileId.ANIMATED_WEBP)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(StikColors.Surface)
+                                .border(1.dp, StikColors.Border, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.editor_transparent_audio_note),
+                                color = StikColors.Muted,
+                                fontSize = 11.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = stringResource(R.string.editor_switch_mp4_audio),
+                                color = StikColors.Accent,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { viewModel.selectTransparentMatte(false) }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
                 }
             } else {
                 // Empty drop / pick zone
@@ -906,6 +949,7 @@ private fun ReadyPreviewCard(
     imageLoader: ImageLoader,
     onShare: () -> Unit,
     onSave: () -> Unit,
+    onQuickSendToWhatsApp: () -> Unit,
     onAddToWhatsApp: () -> Unit,
     onBack: () -> Unit,
 ) {
@@ -937,16 +981,17 @@ private fun ReadyPreviewCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .clip(RoundedCornerShape(18.dp))
             .background(StikColors.Surface)
             .border(1.5.dp, StikColors.Accent, RoundedCornerShape(18.dp))
             .padding(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Box(
             modifier = Modifier
-                .size(210.dp)
+                .size(200.dp)
                 .clip(RoundedCornerShape(12.dp))
                 .background(Color.Black),
             contentAlignment = Alignment.Center,
@@ -984,13 +1029,28 @@ private fun ReadyPreviewCard(
             fontSize = 12.sp,
         )
 
+        if (isWebp) {
+            ActionPill(
+                text = stringResource(R.string.wa_quick_send_sticker),
+                accent = true,
+                onClick = onQuickSendToWhatsApp,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            ActionPill(
+                text = stringResource(R.string.wa_add_to_pack),
+                accent = false,
+                onClick = onAddToWhatsApp,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ActionPill(
                 text = stringResource(R.string.share_btn),
-                accent = true,
+                accent = !isWebp,
                 onClick = onShare,
                 modifier = Modifier.weight(1f),
             )
@@ -1003,11 +1063,18 @@ private fun ReadyPreviewCard(
         }
 
         if (isWebp) {
-            ActionPill(
-                text = stringResource(R.string.wa_add_to_pack),
-                accent = true,
-                onClick = onAddToWhatsApp,
-                modifier = Modifier.fillMaxWidth(),
+            Text(
+                text = stringResource(R.string.wa_webp_note),
+                color = StikColors.Muted,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
+            )
+        } else if (isMp4) {
+            Text(
+                text = stringResource(R.string.wa_mp4_sound_note),
+                color = StikColors.Muted,
+                fontSize = 11.sp,
+                textAlign = TextAlign.Center,
             )
         }
 

@@ -107,6 +107,43 @@ class WhatsAppPackRepository @Inject constructor(
         dao.touchPack(packId, Instant.now().toString())
     }
 
+    suspend fun quickInstallPackForSticker(
+        webpBytes: ByteArray,
+        isAnimated: Boolean,
+    ): WhatsAppPackWithStickers {
+        val existing = dao.listPacks().firstOrNull {
+            it.pack.animated == isAnimated &&
+                it.pack.name == QUICK_PACK_NAME &&
+                it.stickers.size < Limits.MAX_WHATSAPP_PACK_STICKERS
+        }?.pack ?: createPack(QUICK_PACK_NAME, "StikSound", animated = isAnimated)
+
+        addStickerToPack(existing.packId, webpBytes)
+        return padPackToMinimum(existing.packId, fallbackBytes = webpBytes)
+    }
+
+    suspend fun padPackToMinimum(
+        packId: String,
+        fallbackBytes: ByteArray? = null,
+    ): WhatsAppPackWithStickers {
+        val current = dao.getPack(packId)
+            ?: throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Sticker pack not found.")
+        val fillBytes = fallbackBytes ?: run {
+            val lastSticker = current.stickers.maxByOrNull { it.sortOrder }
+                ?: throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Add a sticker before installing.")
+            val file = File(File(packsDir, packId), lastSticker.fileName)
+            if (!file.exists()) {
+                throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Sticker file missing in pack.")
+            }
+            file.readBytes()
+        }
+        val missing = (Limits.MIN_WHATSAPP_PACK_STICKERS - current.stickers.size).coerceAtLeast(0)
+        repeat(missing) {
+            addStickerToPack(packId, fillBytes)
+        }
+        return dao.getPack(packId)
+            ?: throw StikSoundException(StikSoundErrorCode.PACKAGE_INVALID, "Sticker pack not found.")
+    }
+
     suspend fun removeSticker(packId: String, stickerId: String) = withContext(Dispatchers.IO) {
         val pack = dao.getPack(packId) ?: return@withContext
         val target = pack.stickers.firstOrNull { it.id == stickerId }
@@ -170,4 +207,8 @@ class WhatsAppPackRepository @Inject constructor(
         scaled.recycle()
         out.toByteArray()
     }.getOrNull()
+
+    private companion object {
+        const val QUICK_PACK_NAME = "StikSound Quick"
+    }
 }

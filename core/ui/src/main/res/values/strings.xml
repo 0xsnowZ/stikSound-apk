@@ -185,7 +185,9 @@
     <string name="err_camera_unavailable_action">Make sure no other app is using it, or use the native camera / local file button.</string>
     <string name="wa_packs_menu">WhatsApp Packs</string>
     <string name="wa_add_to_pack">Add to WhatsApp Pack</string>
+    <string name="wa_quick_send_sticker">Send as WhatsApp Sticker</string>
     <string name="wa_install_pack">Add to WhatsApp</string>
+    <string name="wa_pack_install_autofill">Add to WhatsApp (3× fill)</string>
     <string name="wa_pack_new">New sticker pack</string>
     <string name="wa_pack_name_hint">Pack name</string>
     <string name="wa_pack_author_hint">Creator name</string>
@@ -193,6 +195,10 @@
     <string name="wa_pack_animated_tag">Animated</string>
     <string name="wa_pack_static_tag">Static</string>
     <string name="wa_not_installed">WhatsApp is not installed on this device.</string>
+    <string name="wa_webp_note">Use Send as WhatsApp Sticker for a transparent sticker (Share sends a photo with black background). WebP packs are silent; for sound stickers pick White/Black/Color + audio → Save MP4 → WhatsApp Stickers → Create.</string>
+    <string name="wa_mp4_sound_note">Share sends a normal video. For a WhatsApp Sound Sticker (Beta): tap Save to Gallery → in WhatsApp open Stickers → Create → pick the video in Movies/StikSound.</string>
+    <string name="editor_transparent_audio_note">Transparent WebP stickers are silent in WhatsApp.</string>
+    <string name="editor_switch_mp4_audio">Keep Audio (MP4)</string>
     <string name="share_btn">Share</string>
     <string name="save_gallery_btn">Save to Gallery</string>
     <string name="saved_to_gallery">Saved to {location}</string>

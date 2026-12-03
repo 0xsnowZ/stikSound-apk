@@ -17,6 +17,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.core.content.FileProvider
 import androidx.core.content.IntentCompat
 import androidx.lifecycle.ViewModelProvider
@@ -119,8 +120,8 @@ class AnimatedWhatsAppE2eTest {
             assertTrue(mp4Artifact.bytes.size > 1_000)
 
             // Verify ReadyPreviewCard renders Share & Save to Gallery
-            composeRule.onAllNodesWithText("Share")[0].assertIsDisplayed()
-            composeRule.onAllNodesWithText("Save to Gallery")[0].assertIsDisplayed()
+            composeRule.onAllNodesWithText("Share")[0].performScrollTo().assertIsDisplayed()
+            composeRule.onAllNodesWithText("Save to Gallery")[0].performScrollTo().assertIsDisplayed()
 
             // Verify real encoded MP4 tracks & duration (~5000ms) with MediaExtractor + MediaMetadataRetriever
             val mp4CheckFile = File(context.cacheDir, "e2e_exported.mp4").apply { writeBytes(mp4Artifact.bytes) }
@@ -142,14 +143,14 @@ class AnimatedWhatsAppE2eTest {
             }
 
             // Save to MediaStore.Video
-            composeRule.onAllNodesWithText("Save to Gallery")[0].performClick()
+            composeRule.onAllNodesWithText("Save to Gallery")[0].performScrollTo().performClick()
             composeRule.waitUntil(timeoutMillis = 10_000) {
                 viewModel.uiState.value.toastMessage != null
             }
             viewModel.clearToast()
 
             // 6. Export Sound Bundle (.stiksound.zip: Animated WebP + Ogg/Opus)
-            composeRule.onNodeWithText("Back").performClick()
+            composeRule.onNodeWithText("Back").performScrollTo().performClick()
             viewModel.setExportProfile(ExportProfileId.SOUND_BUNDLE)
             composeRule.onNodeWithContentDescription(exportDesc).performClick()
             waitForConditionOrError(viewModel, timeoutMillis = 45_000) {
@@ -167,7 +168,7 @@ class AnimatedWhatsAppE2eTest {
             assertTrue(bundleOgg.decodeToString().contains("OpusHead"))
 
             // 7. Export Animated WebP + populate 3-sticker Animated WhatsApp Pack + verify UI & install Intent
-            composeRule.onNodeWithText("Back").performClick()
+            composeRule.onNodeWithText("Back").performScrollTo().performClick()
             viewModel.setExportProfile(ExportProfileId.ANIMATED_WEBP)
             composeRule.onNodeWithContentDescription(exportDesc).performClick()
             waitForConditionOrError(viewModel, timeoutMillis = 45_000) {
@@ -177,7 +178,8 @@ class AnimatedWhatsAppE2eTest {
             val validWebp = RustMediaBridge.validateWhatsappWebp(animWebpArtifact.bytes, requireAnimated = true)
             assertTrue(validWebp.animated)
             assertTrue(validWebp.byteLen.toInt() <= Limits.MAX_ANIMATED_WEBP_BYTES)
-            composeRule.onNodeWithText("Add to WhatsApp Pack").assertIsDisplayed()
+            composeRule.onNodeWithText("Send as WhatsApp Sticker").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Add to WhatsApp Pack").performScrollTo().assertIsDisplayed()
 
             val pack = runBlocking { packRepo.createPack("E2E Animated Pack", "StikSound", animated = true) }
             try {
@@ -237,7 +239,7 @@ class AnimatedWhatsAppE2eTest {
             val mp4InputFile = File(context.cacheDir, "e2e_video2_in.mp4").apply { writeBytes(mp4Artifact.bytes) }
             try {
                 val mp4InputUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", mp4InputFile)
-                composeRule.onNodeWithText("Back").performClick()
+                composeRule.onNodeWithText("Back").performScrollTo().performClick()
                 viewModel.handleVisualUri(mp4InputUri)
                 composeRule.waitUntil(timeoutMillis = 15_000) {
                     viewModel.uiState.value.activeVideoJob != null && !viewModel.uiState.value.isBusy
@@ -348,8 +350,8 @@ class AnimatedWhatsAppE2eTest {
                 decodedBlackWebp.recycle()
             }
 
-            // 3. Switch back to Transparent & export -> Transparent Static WebP
-            composeRule.onNodeWithText("Back").performClick()
+            // 3. Switch back to Transparent & export -> Transparent Static WebP + 1-tap WhatsApp Quick Sticker Pack
+            composeRule.onNodeWithText("Back").performScrollTo().performClick()
             composeRule.onNodeWithText("Transparent").performClick()
             composeRule.onNodeWithContentDescription(exportDesc).performClick()
             waitForConditionOrError(viewModel, timeoutMillis = 30_000) {
@@ -358,13 +360,46 @@ class AnimatedWhatsAppE2eTest {
             val transparentWebp = checkNotNull(viewModel.uiState.value.readyArtifact).bytes
             val validTransparent = RustMediaBridge.validateWhatsappWebp(transparentWebp, requireAnimated = false)
             assertEquals(512, validTransparent.width.toInt())
+            composeRule.onNodeWithText("Send as WhatsApp Sticker").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Add to WhatsApp Pack").performScrollTo().assertIsDisplayed()
 
-            // 4. Add audio & change background to White -> VIDEO_MP4 export
-            composeRule.onNodeWithText("Back").performClick()
+            val whatsAppDao = EntryPointAccessors.fromApplication(
+                context.applicationContext,
+                StickerContentProvider.ProviderEntryPoint::class.java,
+            ).whatsAppPackDao()
+            val packRepo = WhatsAppPackRepository(context.applicationContext, whatsAppDao)
+            val quickPack = runBlocking { packRepo.quickInstallPackForSticker(transparentWebp, isAnimated = false) }
+            try {
+                assertEquals(Limits.MIN_WHATSAPP_PACK_STICKERS, quickPack.stickers.size)
+                assertFalse(quickPack.pack.animated)
+                val authority = "${context.packageName}.stickercontentprovider"
+                val metaUri = Uri.parse("content://$authority/metadata/${quickPack.pack.packId}")
+                context.contentResolver.query(metaUri, null, null, null, null)?.use { c ->
+                    assertTrue(c.moveToFirst())
+                    assertEquals(quickPack.pack.packId, c.getString(c.getColumnIndexOrThrow("sticker_pack_identifier")))
+                    assertEquals(0, c.getInt(c.getColumnIndexOrThrow("animated_sticker_pack")))
+                    assertTrue(c.getString(c.getColumnIndexOrThrow("image_data_version")).isNotBlank())
+                } ?: throw AssertionError("StickerContentProvider quick pack /metadata returned null cursor")
+            } finally {
+                runBlocking { packRepo.deletePack(quickPack.pack.packId) }
+            }
+
+            // 4. Add audio while Transparent -> auto-switches to VIDEO_MP4 (never silently drops sound),
+            //    and explicit Transparent tap shows Keep Audio (MP4) switch banner; then export White MP4.
+            composeRule.onNodeWithText("Back").performScrollTo().performClick()
             viewModel.handleAudioUri(wavUri)
             waitForConditionOrError(viewModel, timeoutMillis = 15_000) {
                 viewModel.uiState.value.manifest.audios.isNotEmpty() && !viewModel.uiState.value.isBusy
             }
+            assertEquals(ExportProfileId.VIDEO_MP4, viewModel.uiState.value.manifest.export.profile)
+            assertFalse(viewModel.uiState.value.transparentBg)
+
+            composeRule.onNodeWithText("Transparent").performClick()
+            assertEquals(ExportProfileId.STANDARD_WEBP, viewModel.uiState.value.manifest.export.profile)
+            composeRule.onNodeWithText("Transparent WebP stickers are silent in WhatsApp.").assertIsDisplayed()
+            composeRule.onNodeWithText("Keep Audio (MP4)").performClick()
+            assertEquals(ExportProfileId.VIDEO_MP4, viewModel.uiState.value.manifest.export.profile)
+
             composeRule.onNodeWithText("White").performClick()
             assertEquals(ExportProfileId.VIDEO_MP4, viewModel.uiState.value.manifest.export.profile)
             composeRule.onNodeWithContentDescription(exportDesc).performClick()
@@ -381,7 +416,7 @@ class AnimatedWhatsAppE2eTest {
             }
 
             // 5. Restore original background & verify direct "Black" tap on opaque image auto-removes + changes BG
-            composeRule.onNodeWithText("Back").performClick()
+            composeRule.onNodeWithText("Back").performScrollTo().performClick()
             composeRule.onNodeWithText("Restore BG").performClick()
             assertFalse(viewModel.uiState.value.hasBackgroundCutout)
             composeRule.onNodeWithText("Black").performClick()

@@ -1,6 +1,7 @@
 package app.stiksound.feature.editor
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
@@ -45,6 +46,7 @@ import app.stiksound.core.network.MyInstantsRepository
 import app.stiksound.core.network.MyInstantsSearchResult
 import app.stiksound.core.network.UpdateChecker
 import app.stiksound.core.rustbridge.RustMediaBridge
+import app.stiksound.feature.whatsapp.WhatsAppPackRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -116,6 +118,7 @@ class EditorViewModel @Inject constructor(
     private val settings: SettingsDataStore,
     private val updateChecker: UpdateChecker,
     private val bgRemover: BackgroundRemovalEngine,
+    private val whatsAppPackRepo: WhatsAppPackRepository,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(EditorUiState(manifest = createBlankManifest()))
@@ -750,6 +753,29 @@ class EditorViewModel @Inject constructor(
 
     suspend fun buildShareIntent(artifact: ExportArtifact) = storage.buildShareIntent(artifact)
 
+    suspend fun prepareQuickWhatsAppStickerIntent(webpBytes: ByteArray, isAnimated: Boolean): Intent? {
+        _uiState.update { it.copy(isBusy = true, activeError = null) }
+        return try {
+            val pack = whatsAppPackRepo.quickInstallPackForSticker(webpBytes, isAnimated)
+            val intent = whatsAppPackRepo.buildInstallIntent(pack)
+            if (intent == null) {
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        toastMessage = context.getString(app.stiksound.core.ui.R.string.wa_not_installed),
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(isBusy = false) }
+            }
+            intent
+        } catch (e: Throwable) {
+            Log.e("EditorViewModel", "Quick WhatsApp sticker install failed", e)
+            _uiState.update { it.copy(isBusy = false, activeError = e) }
+            null
+        }
+    }
+
     fun saveReadyToGallery() {
         val art = _uiState.value.readyArtifact ?: return
         viewModelScope.launch {
@@ -988,11 +1014,9 @@ class EditorViewModel @Inject constructor(
             }
 
             _uiState.update {
-                val nextProfile = if (!it.transparentBg && state.manifest.export.profile == ExportProfileId.STANDARD_WEBP) {
-                    ExportProfileId.VIDEO_MP4
-                } else {
-                    state.manifest.export.profile
-                }
+                val switchesToMp4 = state.manifest.export.profile == ExportProfileId.STANDARD_WEBP ||
+                    state.manifest.export.profile == ExportProfileId.ANIMATED_WEBP
+                val nextProfile = if (switchesToMp4) ExportProfileId.VIDEO_MP4 else state.manifest.export.profile
                 it.copy(
                     manifest = state.manifest.copy(
                         project = state.manifest.project.copy(updated_at = nowUtc()),
@@ -1002,6 +1026,7 @@ class EditorViewModel @Inject constructor(
                         active_association_id = assoc?.id,
                         export = state.manifest.export.copy(profile = nextProfile),
                     ),
+                    transparentBg = if (switchesToMp4) false else it.transparentBg,
                     assets = nextAssets,
                     waveformPeaks = probed.peaks,
                     isBusy = false,

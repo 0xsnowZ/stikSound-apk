@@ -248,30 +248,39 @@ fun WhatsAppPacksDialog(
                             }
 
                             val readyToInstall = count >= Limits.MIN_WHATSAPP_PACK_STICKERS
+                            val canQuickPad = count in 1 until Limits.MIN_WHATSAPP_PACK_STICKERS
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .defaultMinSize(minHeight = 44.dp)
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(if (readyToInstall) StikColors.Accent else StikColors.Bg)
-                                    .clickable(enabled = readyToInstall) {
-                                        val intent = runCatching { viewModel.repo.buildInstallIntent(item) }.getOrNull()
-                                        if (intent != null) {
-                                            context.startActivity(intent)
-                                        } else {
-                                            statusMessage = context.getString(R.string.wa_not_installed)
+                                    .background(if (readyToInstall || canQuickPad) StikColors.Accent else StikColors.Bg)
+                                    .clickable(enabled = readyToInstall || canQuickPad) {
+                                        scope.launch {
+                                            val prepared = runCatching {
+                                                if (readyToInstall) item else viewModel.repo.padPackToMinimum(pack.packId)
+                                            }.getOrElse { err ->
+                                                statusMessage = err.message
+                                                null
+                                            } ?: return@launch
+                                            val intent = runCatching { viewModel.repo.buildInstallIntent(prepared) }.getOrNull()
+                                            if (intent != null) {
+                                                context.startActivity(intent)
+                                            } else {
+                                                statusMessage = context.getString(R.string.wa_not_installed)
+                                            }
                                         }
                                     }
                                     .padding(horizontal = 12.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = if (readyToInstall) {
-                                        stringResource(R.string.wa_install_pack)
-                                    } else {
-                                        stringResource(R.string.wa_pack_need_three).replace("{count}", count.toString())
+                                    text = when {
+                                        readyToInstall -> stringResource(R.string.wa_install_pack)
+                                        canQuickPad -> stringResource(R.string.wa_pack_install_autofill)
+                                        else -> stringResource(R.string.wa_pack_need_three).replace("{count}", count.toString())
                                     },
-                                    color = if (readyToInstall) StikColors.OnAccent else StikColors.Muted,
+                                    color = if (readyToInstall || canQuickPad) StikColors.OnAccent else StikColors.Muted,
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                 )
